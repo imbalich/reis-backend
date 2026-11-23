@@ -31,9 +31,15 @@ from typing import Sequence
 # from backend.app.calcu.crud.crud_science_warehouse_statistics import (
 #     science_warehouse_statistics_dao,
 # )
-from backend.app.fit.service.part_strategy_service import part_strategy_service
-from backend.app.fit.service.part_fit_service import part_fit_service
+from backend.app.calcu.service.distribute_service import distribute_service
+from backend.app.fit.schema.fit_param import CreateFitPartInParam, FitCheckType, FitMethodType
+from backend.app.fit_aaron.service.part_fit_service import part_fit_service
 from backend.app.fit.utils.time_utils import dateutils
+from backend.common.industry import Industry, resolve_industry
+from backend.common.product_config import (
+    normalize_product_config_code,
+    product_config_codes_equal,
+)
 from backend.database.db import async_db_session
 from backend.utils.snowflake import snowflake
 
@@ -102,7 +108,10 @@ def is_failure_date_valid(failure_date_str: str, cutoff_date: date) -> bool:
 class ScienceWarehouseService:
     @staticmethod
     async def calculate_science_warehouse_requirements(
-        time_interval_days: int = 180, input_date: date = None
+        time_interval_days: int = 180,
+        input_date: date = None,
+        product_model: str | None = None,
+        product_config_code: str | None = None,
     ) -> "ScienceWarehouseCalculationResponse":
         """
         科学库存需求计算主流程
@@ -114,7 +123,11 @@ class ScienceWarehouseService:
         start_time = time.time()
 
         if not input_date:
-            input_date = date.today()
+            from backend.app.calcu.schema.science_warehouse import (
+                DEFAULT_SCIENCE_WAREHOUSE_INPUT_DATE,
+            )
+
+            input_date = DEFAULT_SCIENCE_WAREHOUSE_INPUT_DATE
 
         # 1. 获取所有库房备品清单
         warehouse_spares = await ScienceWarehouseService.get_all_warehouse_spare_list()
@@ -159,7 +172,12 @@ class ScienceWarehouseService:
                 # 计算该库房该备品的需求
                 spare_start = time.time()
                 requirement_result = await ScienceWarehouseService.calculate_spare_requirement_with_coverage(
-                    warehouse_code, spare_part, time_interval_days, input_date
+                    warehouse_code,
+                    spare_part,
+                    time_interval_days,
+                    input_date,
+                    product_model=product_model,
+                    product_config_code=product_config_code,
                 )
                 spare_duration = time.time() - spare_start
 
@@ -257,7 +275,13 @@ class ScienceWarehouseService:
 
         # 5. 保存计算结果到数据库
         await ScienceWarehouseService.save_calculation_results(
-            calculation_id, results, statistics, time_interval_days, input_date
+            calculation_id,
+            results,
+            statistics,
+            time_interval_days,
+            input_date,
+            product_model=product_model,
+            product_config_code=product_config_code,
         )
 
         # 导入Schema类
@@ -275,6 +299,27 @@ class ScienceWarehouseService:
                 "input_date": input_date.isoformat() if input_date else None,
             },
         )
+
+    @staticmethod
+    def build_failure_dimension_key(failure: Any) -> str:
+        return "_".join(
+            [
+                getattr(failure, "product_model", "") or "",
+                normalize_product_config_code(
+                    getattr(failure, "product_config_code", None)
+                ),
+                getattr(failure, "fault_material_code", "") or "",
+            ]
+        )
+
+    @staticmethod
+    def group_failures_by_dimension(failures: List[Any]) -> dict[str, list[Any]]:
+        grouped: dict[str, list[Any]] = defaultdict(list)
+        for failure in failures:
+            grouped[ScienceWarehouseService.build_failure_dimension_key(failure)].append(
+                failure
+            )
+        return grouped
 
     @staticmethod
     async def get_all_warehouse_spare_list() -> Dict[str, List[Dict[str, Any]]]:
@@ -302,7 +347,12 @@ class ScienceWarehouseService:
 
     @staticmethod
     async def calculate_spare_requirement_with_coverage(
-        warehouse_code: str, spare_part: dict, time_interval_days: int, input_date: date
+        warehouse_code: str,
+        spare_part: dict,
+        time_interval_days: int,
+        input_date: date,
+        product_model: str | None = None,
+        product_config_code: str | None = None,
     ) -> Dict[str, Any]:
         """
         计算单个库房单个备品的需求数量（考虑库房-路局-产品关系）
@@ -336,6 +386,8 @@ class ScienceWarehouseService:
             related_models = await ScienceWarehouseService.get_models_using_spare(
                 spare_part["part_code"]
             )
+            if product_model is not None:
+                related_models = [model for model in related_models if model == product_model]
 
             if not related_models:
                 result["mapping_errors"].append(
@@ -419,8 +471,22 @@ class ScienceWarehouseService:
 
                 # 检查故障部件是否能映射到目标备品
                 for failure in time_filtered_failures:
+                    if product_model is not None and failure.product_model != product_model:
+                        continue
+                    if (
+                        product_config_code is not None
+                        and not product_config_codes_equal(
+                            getattr(failure, "product_config_code", None),
+                            product_config_code,
+                        )
+                    ):
+                        continue
                     mapping = await ScienceWarehouseService.get_part_spare_mapping(
-                        failure.product_model, failure.fault_material_code
+                        failure.product_model,
+                        normalize_product_config_code(
+                            getattr(failure, "product_config_code", None)
+                        ),
+                        failure.fault_material_code,
                     )
 
                     if mapping and mapping.spare_part_code == spare_part["part_code"]:
@@ -519,11 +585,10 @@ class ScienceWarehouseService:
         """
 
         try:
-            # 1. 按产品型号+零部件编码分组故障数据
-            failures_by_model_part = defaultdict(list)
-            for failure in failures:
-                key = f"{failure.product_model}_{failure.fault_material_code}"
-                failures_by_model_part[key].append(failure)
+            # 1. 按产品型号+派生码+零部件编码分组故障数据
+            failures_by_model_part = ScienceWarehouseService.group_failures_by_dimension(
+                failures
+            )
 
             # 2. 对每个型号+零部件组合进行备件量计算
             total_requirement = 0.0
@@ -534,8 +599,12 @@ class ScienceWarehouseService:
             exponential_fit_fail_count = 0
 
             for model_part_key, model_part_failures in failures_by_model_part.items():
-                # 解析型号和零部件编码
-                product_model, part_code = model_part_key.split("_", 1)
+                # 解析型号、派生码和零部件编码
+                product_model, product_config_code, part_code = model_part_key.split("_", 2)
+                product_config_code = normalize_product_config_code(product_config_code)
+                product_numbers = list(
+                    set([f.product_number for f in model_part_failures])
+                )
 
                 # 检查故障数量是否足够（需要 > 4 个）
                 if len(model_part_failures) <= 4:
@@ -545,51 +614,61 @@ class ScienceWarehouseService:
                         model_part_spare_quantity = await ScienceWarehouseService.exponential_fit_for_insufficient_data(
                             model_part_failures,
                             product_model,
+                            product_config_code,
                             part_code,
                             time_interval_days,
                             input_date,
                         )
 
                         if model_part_spare_quantity > 0:
-                            # 指数分布拟合成功
-                            total_requirement += model_part_spare_quantity
-                            responsible_products += len(
-                                set([f.product_number for f in model_part_failures])
-                            )
-                            exponential_fit_success_count += 1
+                            group_has_responsible_product = False
+
+                            for product_number in product_numbers:
+                                maintenance_responsibility = (
+                                    await ScienceWarehouseService.check_maintenance_responsibility(
+                                        product_number, warehouse_code, spare_part_code
+                                    )
+                                )
+
+                                if maintenance_responsibility["responsible"]:
+                                    group_has_responsible_product = True
+                                    responsible_products += 1
+                                else:
+                                    non_responsible_products += 1
+
+                            if group_has_responsible_product:
+                                total_requirement += model_part_spare_quantity
+                                exponential_fit_success_count += 1
+                            else:
+                                insufficient_failure_data_combinations += 1
+                                exponential_fit_fail_count += 1
                         else:
                             # 指数分布拟合失败，使用默认值
                             insufficient_failure_data_combinations += 1
-                            non_responsible_products += len(
-                                set([f.product_number for f in model_part_failures])
-                            )
+                            non_responsible_products += len(product_numbers)
                             exponential_fit_fail_count += 1
 
                     except Exception as e:
                         # 指数分布拟合异常，使用默认值
                         insufficient_failure_data_combinations += 1
-                        non_responsible_products += len(
-                            set([f.product_number for f in model_part_failures])
-                        )
+                        non_responsible_products += len(product_numbers)
                         exponential_fit_fail_count += 1
 
                     continue
 
-                # 获取该型号+零部件的所有产品编号
-                product_numbers = list(
-                    set([f.product_number for f in model_part_failures])
+                # 样本足够：先查拟合结果库，没有则 Aaron 计算入库后再查
+                best_distribution = (
+                    await ScienceWarehouseService.get_or_create_aaron_distribution(
+                        product_model,
+                        part_code,
+                        product_config_code,
+                        input_date,
+                    )
                 )
-
-                # 使用已过滤的故障数据进行打标处理
-                tags = await part_strategy_service.part_tag_process_with_failures(
-                    product_model, part_code, input_date, model_part_failures
-                )
-
-                # 进行拟合
-                fit_result = await part_fit_service.tag_fit(tags)
-
-                # 获取最佳分布
-                best_distribution = fit_result.best_distribution
+                if best_distribution is None:
+                    insufficient_failure_data_combinations += 1
+                    non_responsible_products += len(product_numbers)
+                    continue
 
                 # 计算该型号+零部件的备件量
                 model_part_spare_quantity = (
@@ -601,6 +680,8 @@ class ScienceWarehouseService:
                     )
                 )
 
+                group_has_responsible_product = False
+
                 # 检查每个产品是否由该库房负责维护
                 for product_number in product_numbers:
                     maintenance_responsibility = (
@@ -610,12 +691,14 @@ class ScienceWarehouseService:
                     )
 
                     if maintenance_responsibility["responsible"]:
-                        # 该库房负责维护，计入总需求
-                        total_requirement += model_part_spare_quantity
+                        group_has_responsible_product = True
                         responsible_products += 1
                     else:
                         # 该库房不负责维护，不计入总需求
                         non_responsible_products += 1
+
+                if group_has_responsible_product:
+                    total_requirement += model_part_spare_quantity
 
             return {
                 "success": True,
@@ -635,6 +718,45 @@ class ScienceWarehouseService:
             return {"success": False, "error": str(e)}
 
     @staticmethod
+    async def get_or_create_aaron_distribution(
+        product_model: str,
+        part_code: str,
+        product_config_code: str,
+        input_date: date,
+    ):
+        """先查 fit_part，没有则 Aaron 拟合入库后再查。"""
+        product_config_code = normalize_product_config_code(product_config_code)
+
+        async def _lookup():
+            for source in (False, True):
+                distribution = await distribute_service.get_part_distribution(
+                    product_model,
+                    part_code,
+                    product_config_code=product_config_code,
+                    method=FitMethodType.MLE,
+                    check=FitCheckType.BIC,
+                    source=source,
+                )
+                if distribution is not None:
+                    return distribution
+            return None
+
+        distribution = await _lookup()
+        if distribution is not None:
+            return distribution
+
+        await part_fit_service.create(
+            obj=CreateFitPartInParam(
+                model=product_model,
+                part=part_code,
+                product_config_code=product_config_code,
+                input_date=input_date.isoformat(),
+                method=FitMethodType.MLE,
+            )
+        )
+        return await _lookup()
+
+    @staticmethod
     async def calculate_spare_quantity_by_interval(
         best_distribution,
         time_interval_days: int,
@@ -652,6 +774,9 @@ class ScienceWarehouseService:
                 return 0.0
 
             product_model = product_failures[0].product_model
+            product_config_code = normalize_product_config_code(
+                getattr(product_failures[0], "product_config_code", None)
+            )
 
             # 2. 获取产品运行参数
             async with async_db_session() as db:
@@ -662,7 +787,10 @@ class ScienceWarehouseService:
                 from backend.app.datamanage.crud.crud_product import product_dao
 
                 product_data = convert_to_pydantic_model(
-                    await product_dao.get_by_model(db, product_model), ProductParam
+                    await product_dao.railway.get_by_model(
+                        db, product_model, product_config_code=product_config_code
+                    ),
+                    ProductParam,
                 )
 
             # 3. 计算每个产品的备件量
@@ -831,7 +959,14 @@ class ScienceWarehouseService:
             mappings = await part_spare_mapping_dao.get_by_spare_part_code(
                 db, spare_part_code
             )
-            return list(set([mapping.product_model for mapping in mappings]))
+            # 科学库存只针对铁路(评审PR#3意见): 剔除风电型号
+            railway_models = [
+                mapping.product_model for mapping in mappings
+                if await resolve_industry(
+                    db, str(mapping.product_model).strip()
+                ) == Industry.RAILWAY
+            ]
+            return list(set(railway_models))
 
     @staticmethod
     async def get_products_by_allotment_two(allotment_two: str) -> List[str]:
@@ -860,12 +995,14 @@ class ScienceWarehouseService:
 
     @staticmethod
     async def calculate_total_run_time_for_products(
-        product_numbers: List[str], product_model: str
+        product_numbers: List[str], product_model: str, product_config_code: str | None = None
     ) -> float:
         """计算特定产品编号列表的总运行时间"""
         async with async_db_session() as db:
             # 获取产品运行参数
-            product = await product_dao.get_by_model(db, product_model)
+            product = await product_dao.railway.get_by_model(
+                db, product_model, product_config_code=product_config_code
+            )
             if not product:
                 return 0.0
 
@@ -897,6 +1034,7 @@ class ScienceWarehouseService:
     async def exponential_fit_for_insufficient_data(
         model_part_failures: List,
         product_model: str,
+        product_config_code: str | None,
         part_code: str,
         time_interval_days: int,
         input_date: date,
@@ -912,7 +1050,7 @@ class ScienceWarehouseService:
             # 计算这些产品的总运行时间
             total_run_time = (
                 await ScienceWarehouseService.calculate_total_run_time_for_products(
-                    product_numbers, product_model
+                    product_numbers, product_model, product_config_code
                 )
             )
 
@@ -933,7 +1071,9 @@ class ScienceWarehouseService:
             # 计算备件量（使用指数分布的CDF）
             # 获取产品运行参数用于时间转换
             async with async_db_session() as db:
-                product = await product_dao.get_by_model(db, product_model)
+                product = await product_dao.railway.get_by_model(
+                    db, product_model, product_config_code=product_config_code
+                )
                 if not product:
                     return 0.0
 
@@ -962,14 +1102,16 @@ class ScienceWarehouseService:
     async def get_failures_by_product_number(product_number: str) -> List:
         """根据产品编号获取故障数据"""
         async with async_db_session() as db:
-            return await failure_dao.get_by_product_number(db, product_number)
+            return await failure_dao.railway.get_by_product_number(db, product_number)
 
     @staticmethod
-    async def get_part_spare_mapping(product_model: str, original_part_code: str):
+    async def get_part_spare_mapping(
+        product_model: str, product_config_code: str, original_part_code: str
+    ):
         """获取部件与备品映射关系"""
         async with async_db_session() as db:
             return await part_spare_mapping_dao.get_by_original_part_code(
-                db, product_model, original_part_code
+                db, product_model, product_config_code, original_part_code
             )
 
     @staticmethod
@@ -993,6 +1135,8 @@ class ScienceWarehouseService:
         statistics: Dict[str, Any],
         time_interval_days: int,
         input_date: date,
+        product_model: str | None = None,
+        product_config_code: str | None = None,
     ):
         """
         保存计算结果到数据库
@@ -1261,10 +1405,6 @@ class ScienceWarehouseService:
 
         conditions = []
 
-        # 固定条件：required_quantity必须大于0
-        conditions.append(ScienceWarehouseResult.required_quantity > 0)
-        conditions.append(ScienceWarehouseResult.required_quantity >= ScienceWarehouseResult.max_failure_count)
-
         if calculation_id:
             # 计算批次ID支持模糊匹配（因为用户手动输入）
             conditions.append(
@@ -1292,11 +1432,10 @@ class ScienceWarehouseService:
                 )
             )
 
-        return (
-            select(ScienceWarehouseResult)
-            .where(and_(*conditions))
-            .order_by(ScienceWarehouseResult.required_quantity.desc())
-        )
+        stmt = select(ScienceWarehouseResult)
+        if conditions:
+            stmt = stmt.where(and_(*conditions))
+        return stmt.order_by(ScienceWarehouseResult.required_quantity.desc())
 
     @staticmethod
     async def get_warehouse_code_name_pairs() -> Sequence[List[str]]:

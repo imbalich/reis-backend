@@ -67,9 +67,11 @@ def convert_dict_to_pydantic_model(value: dict, model: Type[T]) -> T:
 def convert_to_product_distribution_params(
     fit_results: pd.DataFrame,
     model: str,
+    product_config_code: str | None,
     input_date: date,
     method: FitMethodType,
     source: bool,
+    industry: str = 'railway',
 ) -> List[CreateProductDistributionParam]:
     distribution_params = []
     # 计算group_id
@@ -78,8 +80,10 @@ def convert_to_product_distribution_params(
         param = CreateProductDistributionParam(
             group_id=group_id,
             model=model,
+            product_config_code=product_config_code,
             input_date=input_date,  # 注意：这里移除了 .today()
             method=method,
+            industry=industry,
             distribution=row["Distribution"],
             alpha=(
                 float(row["Alpha"])
@@ -167,10 +171,12 @@ def convert_to_product_distribution_params(
 def convert_to_part_distribution_params(
     fit_results: pd.DataFrame,
     model: str,
+    product_config_code: str | None,
     part: str,
     input_date: date,
     method: FitMethodType,
     source: bool,
+    industry: str = 'railway',
 ) -> List[CreatePartDistributionParam]:
     distribution_params = []
     # 计算group_id
@@ -179,9 +185,11 @@ def convert_to_part_distribution_params(
         param = CreatePartDistributionParam(
             group_id=group_id,
             model=model,
+            product_config_code=product_config_code,
             part=part,
             input_date=input_date,  # 注意：这里移除了 .today()
             method=method,
+            industry=industry,
             distribution=row["Distribution"],
             alpha=(
                 float(row["Alpha"])
@@ -267,14 +275,22 @@ def convert_to_part_distribution_params(
 
 
 def convert_to_product_exponential_distribution_params(
-    model: str, input_date: date, method: FitMethodType, source: bool, lambda_: float
+    model: str,
+    product_config_code: str | None,
+    input_date: date,
+    method: FitMethodType,
+    source: bool,
+    lambda_: float,
+    industry: str = 'railway',
 ) -> CreateProductDistributionParam:
     group_id = uuid4_str()
     param = CreateProductDistributionParam(
         group_id=group_id,
         model=model,
+        product_config_code=product_config_code,
         input_date=input_date,  # 注意：这里移除了 .today()
         method=method,
+        industry=industry,
         distribution="Exponential_1P",
         alpha=None,
         beta=None,
@@ -300,19 +316,23 @@ def convert_to_product_exponential_distribution_params(
 
 def convert_to_part_exponential_distribution_params(
     model: str,
+    product_config_code: str | None,
     part: str,
     input_date: date,
     method: FitMethodType,
     source: bool,
     lambda_: float,
+    industry: str = 'railway',
 ) -> CreatePartDistributionParam:
     group_id = uuid4_str()
     param = CreatePartDistributionParam(
         group_id=group_id,
         model=model,
+        product_config_code=product_config_code,
         part=part,
         input_date=input_date,  # 注意：这里移除了 .today()
         method=method,
+        industry=industry,
         distribution="Exponential_1P",
         alpha=None,
         beta=None,
@@ -337,7 +357,10 @@ def convert_to_part_exponential_distribution_params(
 
 
 async def get_ebom_tree_with_parents(
-    db: AsyncSession, model: str, part: str
+    db: AsyncSession,
+    model: str,
+    product_config_code: str | None,
+    part: str,
 ) -> list[Ebom]:
     """
     递归获取完整的BOM树（包括所有父级节点）
@@ -348,7 +371,12 @@ async def get_ebom_tree_with_parents(
     :return: 完整的BOM数据列表（包括当前节点和所有父级节点）
     """
     # 1. 查询当前零部件的数据
-    current_items = await ebom_dao.get_by_model_and_part(db, model, part)
+    current_items = await ebom_dao.get_by_model_and_part(
+        db,
+        model,
+        product_config_code,
+        part,
+    )
     if not current_items:
         return []
 

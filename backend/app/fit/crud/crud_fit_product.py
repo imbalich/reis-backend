@@ -17,11 +17,20 @@ from sqlalchemy_crud_plus import CRUDPlus
 
 from backend.app.fit.model.fit_product import FitProduct
 from backend.app.fit.schema.fit_param import FitCheckType, FitMethodType
+from backend.common.product_config import (
+    apply_product_config_code_filter,
+    build_product_config_code_filter,
+)
 
 
 class CRUDFitProduct(CRUDPlus[FitProduct]):
     async def get_last(
-        self, db: AsyncSession, model: str, input_date: date = None, method: FitMethodType = FitMethodType.MLE
+        self,
+        db: AsyncSession,
+        model: str,
+        input_date: date = None,
+        method: FitMethodType = FitMethodType.MLE,
+        product_config_code: str | None = None,
     ) -> FitProduct | None:
         """
         获取单条型号最后的一条分布信息
@@ -39,6 +48,11 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
             .where(self.model.method == method)
             .order_by(desc(self.model.created_time))
         )
+        product_config_filter = build_product_config_code_filter(
+            self.model.product_config_code, product_config_code
+        )
+        if product_config_filter is not None:
+            stmt = stmt.where(product_config_filter)
         where_list = []
         if input_date:
             where_list.append(self.model.input_date == input_date)
@@ -70,6 +84,8 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
         method: FitMethodType = FitMethodType.MLE,
         check: FitCheckType = FitCheckType.BIC,
         source: bool = False,
+        product_config_code: str | None = None,
+        industry: str | None = None,
     ) -> Sequence[FitProduct]:
         """
         根据型号查询拟合信息:查询最新的拟合信息,以一组的形式出现
@@ -92,6 +108,12 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
 
         # 基本查询条件
         base_conditions = [self.model.model == model, self.model.method == method, self.model.source == source]
+        apply_product_config_code_filter(
+            base_conditions, self.model.product_config_code, product_config_code
+        )
+
+        if industry:
+            base_conditions.append(self.model.industry == industry)
 
         # 如果提供了 input_date，添加到查询条件中
         if input_date:
@@ -125,6 +147,8 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
         method: FitMethodType = FitMethodType.MLE,
         check: FitCheckType = FitCheckType.BIC,
         source: bool = False,
+        product_config_code: str | None = None,
+        industry: str | None = None,
     ) -> FitProduct:
         """
         根据型号和分布查询拟合信息:查询最新的拟合信息,只选取一个
@@ -153,6 +177,12 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
             self.model.method == method,
             self.model.source == source,
         ]
+        apply_product_config_code_filter(
+            base_conditions, self.model.product_config_code, product_config_code
+        )
+
+        if industry:
+            base_conditions.append(self.model.industry == industry)
 
         # 如果提供了 input_date，添加到查询条件中
         if input_date:

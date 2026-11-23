@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy_crud_plus import CRUDPlus
 
 from backend.app.calcu.model.science_warehouse_statistics import ScienceWarehouseStatistics
+from backend.common.product_config import build_product_config_code_filter
 
 
 class CRUDScienceWarehouseStatistics(CRUDPlus[ScienceWarehouseStatistics]):
@@ -15,6 +16,8 @@ class CRUDScienceWarehouseStatistics(CRUDPlus[ScienceWarehouseStatistics]):
     async def get_select(
         self,
         calculation_id: str | None = None,
+        product_model: str | None = None,
+        product_config_code: str | None = None,
     ) -> Select:
         """
         获取科学库存计算统计信息查询语句
@@ -25,6 +28,13 @@ class CRUDScienceWarehouseStatistics(CRUDPlus[ScienceWarehouseStatistics]):
         query = select(self.model)
         if calculation_id:
             query = query.where(self.model.calculation_id == calculation_id)
+        if product_model:
+            query = query.where(self.model.product_model == product_model)
+        product_config_filter = build_product_config_code_filter(
+            self.model.product_config_code, product_config_code
+        )
+        if product_config_filter is not None:
+            query = query.where(product_config_filter)
 
         return query
 
