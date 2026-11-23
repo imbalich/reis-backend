@@ -5,3 +5,4 @@ static/media/
 *.log
 celerybeat-schedule.*
 test/
+app/degrade/script/

@@ -44,7 +44,8 @@ class CRUDFitPart(CRUDPlus[FitPart]):
             .where(self.model.model == model)
             .where(self.model.part == part)
             .where(self.model.method == method)
-            .order_by(desc(self.model.created_time))
+            # created_time 仅到日：同日多组时用 id 降序取最新写入
+            .order_by(desc(self.model.created_time), desc(self.model.id))
         )
         where_list = []
         if input_date:
@@ -132,11 +133,11 @@ class CRUDFitPart(CRUDPlus[FitPart]):
         if input_date:
             base_conditions.append(self.model.input_date == input_date)
 
-        # 子查询：获取最新的group_id
+        # 子查询：获取最新的group_id（同日多组用 id 降序）
         latest_group_subquery = (
             select(self.model.group_id)
             .where(and_(*base_conditions))
-            .order_by(desc(self.model.created_time))
+            .order_by(desc(self.model.created_time), desc(self.model.id))
             .limit(1)
             .scalar_subquery()
         )
@@ -198,7 +199,7 @@ class CRUDFitPart(CRUDPlus[FitPart]):
         latest_group_subquery = (
             select(self.model.group_id)
             .where(and_(*base_conditions))
-            .order_by(desc(self.model.created_time))
+            .order_by(desc(self.model.created_time), desc(self.model.id))
             .limit(1)
             .scalar_subquery()
         )
@@ -261,11 +262,11 @@ class CRUDFitPart(CRUDPlus[FitPart]):
         if input_date:
             base_conditions.append(self.model.input_date == input_date)
 
-        # 子查询：获取最新的group_id
+        # 子查询：获取最新的group_id（同日多组用 id 降序）
         latest_group_subquery = (
             select(self.model.group_id)
             .where(and_(*base_conditions))
-            .order_by(desc(self.model.created_time))
+            .order_by(desc(self.model.created_time), desc(self.model.id))
             .limit(1)
             .scalar_subquery()
         )

@@ -8,3 +8,7 @@ venv/
 .ruff_cache/
 .pytest_cache/
 .promptx/
+.worktrees/
+report.log
+backend/app/calcu/script/output/
+weibull-dome/

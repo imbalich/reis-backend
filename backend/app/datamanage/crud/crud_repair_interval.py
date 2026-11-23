@@ -18,6 +18,19 @@ from backend.app.datamanage.model import RepairInterval
 
 
 class CRUDRepairInterval(CRUDPlus[RepairInterval]):
+
+    async def get_by_model(self, db: AsyncSession, model: str) -> Sequence[RepairInterval]:
+        """
+        按型号取全部修程间隔（含新造），按 repair_years 升序。
+        供 Aaron 质保 is_zhibao 计算，对齐 demo get_repair_interval_by_model。
+        """
+        stmt = (
+            select(self.model)
+            .where(self.model.model == model)
+            .order_by(asc(self.model.repair_years))
+        )
+        results = await db.execute(stmt)
+        return results.scalars().all()
     
     async def get_repair_levels_by_model(self, db: AsyncSession, model: str) -> Sequence[RepairInterval]:
         """
