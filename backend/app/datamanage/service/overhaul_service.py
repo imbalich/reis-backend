@@ -32,10 +32,12 @@ class OverhaulService:
             return parts
     
     @staticmethod
-    async def get_product_no_by_product_model(product_model: str = None) -> Sequence[str]:
+    async def get_product_no_by_product_model(
+        product_model: str = None, check_bezier: str = None
+    ) -> Sequence[str]:
         async with async_db_session() as db:
             product_no = await overhaul_dao.get_distinct_column_values_by_product_model(
-                db, product_model, 'product_no'
+                db, product_model, 'product_no', check_bezier
             )
             return product_no
         

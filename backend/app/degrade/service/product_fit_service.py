@@ -35,7 +35,9 @@ class ProductFitService:
         # 1、获取峰值点列表
         peaks_time = await ProductDistributeService.get_product_distribute(product_model, check_bezier)
         # print("峰值点列表:",peaks_time)
-        curret_value = await  ProductFitService.get_current_check_value(product_model, product_no)
+        curret_value = await ProductFitService.get_current_check_value(
+            product_model, product_no, check_bezier
+        )
 
         # 2、函数拟合并寻找最优模型
         # 时间数据标准化 - 将小时转换为千小时单位
@@ -92,6 +94,7 @@ class ProductFitService:
             'all_negative': bool(all_negative),
             'x_peaks': x_peaks,
             'y_peaks':y_peaks,
+            'repair_levels': peaks_time.get('repair_levels', []),
             'name': best_fit_model['name'],
             'params': best_fit_model['params'],
             'ci': ci,
@@ -106,10 +109,14 @@ class ProductFitService:
         return results
     
     @staticmethod
-    async def get_current_check_value(product_model: str, product_no: str):
+    async def get_current_check_value(
+        product_model: str, product_no: str, check_bezier: str | None = None
+    ):
         async with async_db_session() as db:
             if product_no is not None:
-                current_value = await overhaul_dao.get_by_model_and_no(db, product_model, product_no)
+                current_value = await overhaul_dao.get_by_model_and_no(
+                    db, product_model, product_no, check_bezier
+                )
             else:
                 current_value = None
             return current_value

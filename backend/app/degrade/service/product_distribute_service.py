@@ -7,6 +7,7 @@
 @Author  ：Seven-ln
 @Date    ：2025/8/20 09:48
 """
+from datetime import date
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,8 @@ from reliability.Fitters import Fit_Everything
 
 from backend.app.datamanage.crud.crud_overhaul import overhaul_dao
 from backend.app.datamanage.crud.crud_product import product_dao
+from backend.app.datamanage.crud.crud_repair_interval import repair_interval_dao
+from backend.app.datamanage.model.repair_interval import RepairInterval
 from backend.common.exception.errors import DataValidationError
 
 from backend.database.db import async_db_session
@@ -48,37 +51,60 @@ class ProductDistributeService:
                     msg=f"型号为 {product_model}，检查项为 {check_bezier} 的检修数据不存在"
                 )
 
-            stage_columns = list(basic_data.columns)
+            basic_data = basic_data.rename(columns=lambda column: str(column).strip())
 
-            # if len(stage_columns) < 3:
-            #     raise DataValidationError(
-            #         msg=f"型号为 {product_model}，检查项为 {check_bezier} 的检修阶段数量不足（当前：{len(stage_columns)}个，至少需要3个）"
-            #     )
-
-            # 2、获取年运行小时并计算x_peaks
+            # 2、按型号修程表定位时间。没有数据的修程留空，不把后续修程前移。
             if product_model == "测试" or product_model == "测试负值":
                 repair_worktimes = 13140
                 year_worktimes = 5600
+                stage_columns = ProductDistributeService._legacy_stage_columns(basic_data)
+                if "新造" in stage_columns:
+                    x_hours = [0] + [
+                        repair_worktimes * i for i in range(1, len(stage_columns))
+                    ]
+                else:
+                    x_hours = [
+                        repair_worktimes * (i + 1) for i in range(len(stage_columns))
+                    ]
+                stages = list(zip(stage_columns, x_hours))
             else:
-                repair_worktimes, year_worktimes = (
-                    await ProductDistributeService.repair_interval_times(product_model)
+                _, year_worktimes = await ProductDistributeService.repair_interval_times(
+                    product_model
+                )
+                schedule = await ProductDistributeService.repair_schedule(product_model)
+                print("schedule", schedule)
+                known_levels = {level for level, _years in schedule}
+                unknown_levels = [
+                    level for level in basic_data.columns if level not in known_levels
+                ]
+                if unknown_levels:
+                    raise DataValidationError(
+                        msg=(
+                            f"型号 {product_model} 的检修数据包含修程表中不存在的修程："
+                            f"{'、'.join(unknown_levels)}"
+                        )
+                    )
+                stages = []
+                for level, repair_years in schedule:
+                    if level not in basic_data.columns:
+                        continue
+                    if basic_data[level].dropna().empty:
+                        continue
+                    stages.append((level, float(repair_years) * float(year_worktimes)))
+
+            if not stages:
+                raise DataValidationError(
+                    msg=f"型号为 {product_model}，检查项为 {check_bezier} 没有可用的检修阶段"
                 )
 
-            if "新造" in stage_columns:
-                x_peaks = [0] + [
-                    repair_worktimes * i for i in range(1, len(stage_columns))
-                ]
-            else:
-                x_peaks = [
-                    repair_worktimes * (i + 1) for i in range(len(stage_columns))
-                ]
-
             # 3、拟合每个阶段的分布函数并计算峰值y_peaks
+            x_peaks = []
             y_peaks = []
-            for category in stage_columns:
+            repair_levels = []
+            for category, stage_hours in stages:
                 data = np.array(basic_data[category].dropna().values, dtype=float)
                 # print("data", data)
-                
+
                 # 检查过滤后的数据是否足够
                 if len(data) == 0:
                     raise DataValidationError(
@@ -90,6 +116,8 @@ class ProductDistributeService:
                     # 如果数据全部相同，峰值直接就是这个唯一值，无需拟合
                     peak_y = unique_vals[0]
                     y_peaks.append(float(peak_y))
+                    x_peaks.append(stage_hours)
+                    repair_levels.append(category)
                     continue
 
                 # 针对数据中的负值
@@ -136,6 +164,8 @@ class ProductDistributeService:
                     peak_y = peak_y - offset  # 还原
                     # print("peak_y_restored", peak_y)
                     y_peaks.append(peak_y.tolist())
+                    x_peaks.append(stage_hours)
+                    repair_levels.append(category)
                 except ValueError as e:
                     if "greater than zero" in str(e):
                         raise DataValidationError(
@@ -148,6 +178,7 @@ class ProductDistributeService:
             return {
                 "x_peaks": x_peaks,
                 "y_peaks": y_peaks,
+                "repair_levels": repair_levels,
                 "year_worktimes": year_worktimes,
             }
 
@@ -172,46 +203,24 @@ class ProductDistributeService:
                 overhaul_date = await overhaul_dao.get_by_model_and_bezier(
                     db, product_model, check_bezier
                 )
-                repair_level_order = [
-                    "新造",
-                    "三级修",
-                    "四级修",
-                    "首轮三级修",
-                    "首轮四级修",
-                    "次轮三级修",
-                    "五级修",
-                    "三轮三级修",
-                    "次轮四级修",
-                    "四轮三级修",
-                    "次轮五级修",
-                    "五轮三级修",
-                    "三轮四级修",
-                    "六轮三级修",
-                    "三轮五级修",
-                    "C4",
-                    "C5",
-                    "2C4",
-                    "C6",
-                    "3C4",
-                    "2C5",
-                ]
-
-                # 将数据转换为DataFrame
+                # 将数据转换为DataFrame。列顺序稍后按型号修程表排列，这里不压缩缺失修程。
                 df = pd.DataFrame(
-                    [(x.repair_level, x.check_value) for x in overhaul_date],
+                    [
+                        (
+                            str(x.repair_level).strip() if x.repair_level is not None else x.repair_level,
+                            x.check_value,
+                        )
+                        for x in overhaul_date
+                    ],
                     columns=["repair_level", "check_value"],
                 )
 
-                # 将数据按repair_level进行排序
                 df = df.pivot_table(
                     index=df.groupby("repair_level").cumcount(),
                     columns="repair_level",
                     values="check_value",
                     aggfunc="first",
                 ).reset_index(drop=True)
-                df = df.reindex(
-                    columns=[col for col in repair_level_order if col in df.columns]
-                )
                 return df
             except Exception as e:
                 return {"error": f"数据处理失败: {str(e)}"}
@@ -243,6 +252,85 @@ class ProductDistributeService:
                 return repair_worktimes, year_worktimes
             except DataValidationError:
                 raise
+
+    @staticmethod
+    async def repair_schedule(model: str) -> list[tuple[str, float]]:
+        """型号修程顺序。同一型号多版本时取创建时间最新的一版，再按 repair_years 排列。"""
+        async with async_db_session() as db:
+            rows = list(await repair_interval_dao.get_by_model(db, model))
+        if not rows:
+            raise DataValidationError(
+                msg=f"型号为 {model} 的修程间隔不存在，请检查 dm_repair_interval"
+            )
+
+        grouped: dict[str | None, list[RepairInterval]] = {}
+        for row in rows:
+            grouped.setdefault(row.version, []).append(row)
+        if len(grouped) > 1:
+            def version_rank(version: str | None) -> tuple[date, str]:
+                times = [
+                    item.create_time
+                    for item in grouped[version]
+                    if item.create_time is not None
+                ]
+                latest = max(times) if times else date.min
+                return latest, version or ""
+
+            chosen = max(grouped, key=version_rank)
+            rows = grouped[chosen]
+
+        schedule: list[tuple[str, float]] = []
+        seen: dict[str, float] = {}
+        ordered = sorted(
+            rows,
+            key=lambda item: (item.repair_years is None, float(item.repair_years or 0)),
+        )
+        for row in ordered:
+            if row.repair_levels is None or row.repair_years is None:
+                continue
+            level = str(row.repair_levels).strip()
+            years = float(row.repair_years)
+            if level in seen and seen[level] != years:
+                raise DataValidationError(
+                    msg=f"型号 {model} 的修程 {level} 在修程表中存在多个不同的 repair_years"
+                )
+            if level in seen:
+                continue
+            seen[level] = years
+            schedule.append((level, years))
+        if not schedule:
+            raise DataValidationError(
+                msg=f"型号为 {model} 的修程间隔没有可用的修程和 repair_years"
+            )
+        return schedule
+
+    @staticmethod
+    def _legacy_stage_columns(basic_data: pd.DataFrame) -> list[str]:
+        """测试型号仍按原固定顺序压缩已有修程。"""
+        repair_level_order = [
+            "新造",
+            "三级修",
+            "四级修",
+            "首轮三级修",
+            "首轮四级修",
+            "次轮三级修",
+            "五级修",
+            "三轮三级修",
+            "次轮四级修",
+            "四轮三级修",
+            "次轮五级修",
+            "五轮三级修",
+            "三轮四级修",
+            "六轮三级修",
+            "三轮五级修",
+            "C4",
+            "C5",
+            "2C4",
+            "C6",
+            "3C4",
+            "2C5",
+        ]
+        return [column for column in repair_level_order if column in basic_data.columns]
 
 
 product_distribute_service: ProductDistributeService = ProductDistributeService()

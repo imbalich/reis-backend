@@ -28,10 +28,13 @@ async def get_check_bezier_location_by_product_model(
     models = await overhaul_service.get_check_bezier_by_product_model(product_model=product_model)
     return response_base.success(data=models)
 
-@router.get('/product_no', summary='根据选定的产品型号获取对应的产品编号')
+@router.get('/product_no', summary='根据产品型号和检测项点获取对应的产品编号')
 async def get_overhaul_product_no_by_product_model(
     product_model: Annotated[str | None, Query()] = None,
+    check_bezier: Annotated[str | None, Query()] = None,
 ) -> ResponseModel:
-    models = await overhaul_service.get_product_no_by_product_model(product_model=product_model)
+    models = await overhaul_service.get_product_no_by_product_model(
+        product_model=product_model, check_bezier=check_bezier
+    )
     return response_base.success(data=models)
 

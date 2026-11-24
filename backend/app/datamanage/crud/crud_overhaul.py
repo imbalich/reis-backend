@@ -45,7 +45,11 @@ class CRUDOverhaul(CRUDPlus[Overhaul]):
         return result.scalars().all()
     
     async def get_distinct_column_values_by_product_model(
-        self, db: AsyncSession, product_model: str, column_name: str
+        self,
+        db: AsyncSession,
+        product_model: str,
+        column_name: str,
+        check_bezier: str | None = None,
     ) -> Sequence[Any]:
         """
         获取指定列的所有唯一值，根据产品型号
@@ -62,12 +66,10 @@ class CRUDOverhaul(CRUDPlus[Overhaul]):
 
         # 构建查询
         column = getattr(self.model, column_name)
-        # 先查产品型号==column下的所有product_model，然后针对product_model去重
-        stmt = (
-            select(distinct(column))
-            .where(self.model.product_model == product_model)
-            .order_by(column)
-        )
+        where_list = [self.model.product_model == product_model]
+        if check_bezier:
+            where_list.append(self.model.check_bezier == check_bezier)
+        stmt = select(distinct(column)).where(*where_list).order_by(column)
         # 执行查询
         result = await db.execute(stmt)
 
@@ -96,11 +98,19 @@ class CRUDOverhaul(CRUDPlus[Overhaul]):
         result = await db.execute(stmt)
         return result.scalars().all()
 
-    async def get_by_model_and_no(self, db: AsyncSession, product_model: str, product_no: str)-> Optional[str]:
+    async def get_by_model_and_no(
+        self,
+        db: AsyncSession,
+        product_model: str,
+        product_no: str,
+        check_bezier: str | None = None,
+    ) -> Optional[str]:
         stmt = select(self.model.check_value)
         where_list = []
         where_list.append(self.model.product_model == product_model)
         where_list.append(self.model.product_no == product_no)
+        if check_bezier:
+            where_list.append(self.model.check_bezier == check_bezier)
         if where_list:
             stmt = stmt.where(*where_list).order_by(self.model.repair_level.desc())
             stmt = stmt.limit(1)

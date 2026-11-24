@@ -153,65 +153,65 @@ def fit_functions(x_peaks, y_peaks):
         fits['exponential'] = None
 
     # 8. 幂函数拟合 (scipy curve_fit)
-    try:
-        def power_func(x, a, b, c):
-            return a * np.power(x + 1e-8, b) + c
+    # try:
+    #     def power_func(x, a, b, c):
+    #         return a * np.power(x + 1e-8, b) + c
 
-        p0_power = [np.max(y_peaks), 1.0, np.min(y_peaks)]
-        popt_power, _ = curve_fit(power_func, x_1d, y_peaks, p0=p0_power)
-        y_pred_power = power_func(x_1d, *popt_power)
-        mse_power = mean_squared_error(y_peaks, y_pred_power)
+    #     p0_power = [np.max(y_peaks), 1.0, np.min(y_peaks)]
+    #     popt_power, _ = curve_fit(power_func, x_1d, y_peaks, p0=p0_power)
+    #     y_pred_power = power_func(x_1d, *popt_power)
+    #     mse_power = mean_squared_error(y_peaks, y_pred_power)
 
-        fits['power_law'] = {
-            'func': lambda x: power_func(np.array(x), *popt_power),
-            'name': 'power_law',
-            'params': [float(popt_power[0]), float(popt_power[1]), float(popt_power[2])],
-            'mse': mse_power
-        }
-    except:
-        fits['power_law'] = None
+    #     fits['power_law'] = {
+    #         'func': lambda x: power_func(np.array(x), *popt_power),
+    #         'name': 'power_law',
+    #         'params': [float(popt_power[0]), float(popt_power[1]), float(popt_power[2])],
+    #         'mse': mse_power
+    #     }
+    # except:
+    #     fits['power_law'] = None
 
         # 9. Sigmoid函数拟合 (scipy curve_fit)
-    try:
-        # 统一函数定义
-        def sigmoid_generic(x, a, b, c, d):
-            return a / (1 + np.exp(-b * (x - c))) + d
-        if all_negative:
-            # 策略：限制 a + d <= 0 (即渐近线最大值不超过0)
-            # 初始猜测：
-            # d (底部) 设为最小值, a (幅值) 设为 y 的跨度, c 设为 x 中点
-            d_init = np.min(y_peaks)
-            a_init = np.max(y_peaks) - d_init
-            p0_sigmoid = [a_init, 0.1, np.mean(x_1d), d_init]
+    # try:
+    #     # 统一函数定义
+    #     def sigmoid_generic(x, a, b, c, d):
+    #         return a / (1 + np.exp(-b * (x - c))) + d
+    #     if all_negative:
+    #         # 策略：限制 a + d <= 0 (即渐近线最大值不超过0)
+    #         # 初始猜测：
+    #         # d (底部) 设为最小值, a (幅值) 设为 y 的跨度, c 设为 x 中点
+    #         d_init = np.min(y_peaks)
+    #         a_init = np.max(y_peaks) - d_init
+    #         p0_sigmoid = [a_init, 0.1, np.mean(x_1d), d_init]
             
-            # 设置边界：a > 0 (正向摆幅), b > 0 (保证单调性方向由 a 决定)
-            # 关键约束：d 必须在负数区，且 a + d (上限) 也要在负数区
-            # bounds = ([min_a, min_b, min_c, min_d], [max_a, max_b, max_c, max_d])
-            bounds = (
-                [0, 0, -np.inf, -np.inf], 
-                [np.inf, np.inf, np.inf, 1e-9] # d 最大接近 0
-            )
+    #         # 设置边界：a > 0 (正向摆幅), b > 0 (保证单调性方向由 a 决定)
+    #         # 关键约束：d 必须在负数区，且 a + d (上限) 也要在负数区
+    #         # bounds = ([min_a, min_b, min_c, min_d], [max_a, max_b, max_c, max_d])
+    #         bounds = (
+    #             [0, 0, -np.inf, -np.inf], 
+    #             [np.inf, np.inf, np.inf, 1e-9] # d 最大接近 0
+    #         )
             
-            popt_sigmoid, _ = curve_fit(sigmoid_generic, x_1d, y_peaks, p0=p0_sigmoid, bounds=bounds, maxfev=5000)
+    #         popt_sigmoid, _ = curve_fit(sigmoid_generic, x_1d, y_peaks, p0=p0_sigmoid, bounds=bounds, maxfev=5000)
             
-            # 再次检查：如果拟合出来的上限仍然 > 0，则手动调整 d
-            if popt_sigmoid[0] + popt_sigmoid[3] > 0:
-                popt_sigmoid[3] = -popt_sigmoid[0] - 1e-9
-        else:
+    #         # 再次检查：如果拟合出来的上限仍然 > 0，则手动调整 d
+    #         if popt_sigmoid[0] + popt_sigmoid[3] > 0:
+    #             popt_sigmoid[3] = -popt_sigmoid[0] - 1e-9
+    #     else:
 
-            p0_sigmoid = [np.max(y_peaks) - np.min(y_peaks), 0.1, np.mean(x_1d), np.min(y_peaks)]
-            popt_sigmoid, _ = curve_fit(sigmoid_generic, x_1d, y_peaks, p0=p0_sigmoid, maxfev=5000)
-            # y_pred_sigmoid = sigmoid_generic(x_1d, *popt_sigmoid)
-            # mse_sigmoid = mean_squared_error(y_peaks, y_pred_sigmoid)
+    #         p0_sigmoid = [np.max(y_peaks) - np.min(y_peaks), 0.1, np.mean(x_1d), np.min(y_peaks)]
+    #         popt_sigmoid, _ = curve_fit(sigmoid_generic, x_1d, y_peaks, p0=p0_sigmoid, maxfev=5000)
+    #         # y_pred_sigmoid = sigmoid_generic(x_1d, *popt_sigmoid)
+    #         # mse_sigmoid = mean_squared_error(y_peaks, y_pred_sigmoid)
 
-        fits['sigmoid'] = {
-            'func': lambda x: sigmoid_generic(np.array(x), *popt_sigmoid),
-            'name': 'sigmoid',
-            'params': [float(popt_sigmoid[0]), float(popt_sigmoid[1]), float(popt_sigmoid[2]), float(popt_sigmoid[3])],
-            'mse': mean_squared_error(y_peaks, sigmoid_generic(x_1d, *popt_sigmoid))
-        }
-    except:
-        fits['sigmoid'] = None
+    #     fits['sigmoid'] = {
+    #         'func': lambda x: sigmoid_generic(np.array(x), *popt_sigmoid),
+    #         'name': 'sigmoid',
+    #         'params': [float(popt_sigmoid[0]), float(popt_sigmoid[1]), float(popt_sigmoid[2]), float(popt_sigmoid[3])],
+    #         'mse': mean_squared_error(y_peaks, sigmoid_generic(x_1d, *popt_sigmoid))
+    #     }
+    # except:
+    #     fits['sigmoid'] = None
 
     return fits
 
