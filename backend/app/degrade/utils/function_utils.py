@@ -153,23 +153,23 @@ def fit_functions(x_peaks, y_peaks):
         fits['exponential'] = None
 
     # 8. 幂函数拟合 (scipy curve_fit)
-    # try:
-    #     def power_func(x, a, b, c):
-    #         return a * np.power(x + 1e-8, b) + c
+    try:
+        def power_func(x, a, b, c):
+            return a * np.power(x + 1e-8, b) + c
 
-    #     p0_power = [np.max(y_peaks), 1.0, np.min(y_peaks)]
-    #     popt_power, _ = curve_fit(power_func, x_1d, y_peaks, p0=p0_power)
-    #     y_pred_power = power_func(x_1d, *popt_power)
-    #     mse_power = mean_squared_error(y_peaks, y_pred_power)
+        p0_power = [np.max(y_peaks), 1.0, np.min(y_peaks)]
+        popt_power, _ = curve_fit(power_func, x_1d, y_peaks, p0=p0_power)
+        y_pred_power = power_func(x_1d, *popt_power)
+        mse_power = mean_squared_error(y_peaks, y_pred_power)
 
-    #     fits['power_law'] = {
-    #         'func': lambda x: power_func(np.array(x), *popt_power),
-    #         'name': 'power_law',
-    #         'params': [float(popt_power[0]), float(popt_power[1]), float(popt_power[2])],
-    #         'mse': mse_power
-    #     }
-    # except:
-    #     fits['power_law'] = None
+        fits['power_law'] = {
+            'func': lambda x: power_func(np.array(x), *popt_power),
+            'name': 'power_law',
+            'params': [float(popt_power[0]), float(popt_power[1]), float(popt_power[2])],
+            'mse': mse_power
+        }
+    except:
+        fits['power_law'] = None
 
         # 9. Sigmoid函数拟合 (scipy curve_fit)
     # try:
