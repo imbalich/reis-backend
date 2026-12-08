@@ -52,6 +52,9 @@ def resolve_zhibao_level(large_class: str | None, repair_priod: str | None) -> s
     if large_class == "电机":
         if "C" in rp:
             return "C5"
+        # D 系电机（如 D4/D5/D6）：与电力电子一致取 D5 作质保基数修级
+        if "D" in rp:
+            return "D5"
         if "级修" in rp:
             return "首轮三级修"
         return None

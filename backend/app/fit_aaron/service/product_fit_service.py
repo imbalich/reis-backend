@@ -116,22 +116,27 @@ class ProductFitService:
 
                 tags = await product_strategy_service.model_tag_process(model, input_date)
                 fit = await ProductFitService.tag_fit(tags, method)
-                # 1.将fit.result转换为数据模型
                 distribution_params = convert_to_product_distribution_params(
-                    fit.results, model, input_date, method, not is_system_default
+                    fit.results,
+                    model,
+                    None,
+                    input_date,
+                    method,
+                    not is_system_default,
                 )
-                # 2.将数据模型保存到数据库
                 await fit_product_dao.creates(db, distribution_params)
                 return
 
-            # 如果用户独立输入日期或不同拟合方法，进行拟合
             tags = await product_strategy_service.model_tag_process(model, input_date)
             fit = await ProductFitService.tag_fit(tags, method)
-            # 1.将fit.result转换为数据模型
             distribution_params = convert_to_product_distribution_params(
-                fit.results, model, input_date, method, not is_system_default
+                fit.results,
+                model,
+                None,
+                input_date,
+                method,
+                not is_system_default,
             )
-            # 2.将数据模型保存到数据库
             await fit_product_dao.creates(db, distribution_params)
             return
 
@@ -141,40 +146,86 @@ class ProductFitService:
         单个产品拟合：
         如果输入日期是当前日期且拟合方法为MLE，检查是否存在最近7天内的记录，如果存在，不再进行拟合
         如果用户独立输入日期或不同拟合方法，进行拟合
+
+        打标走 Aaron 整机路径（同零部件非必换件，BOM=1）。
         """
         # 处理 input_date 参数
         input_date = dateutils.validate_and_parse_date(obj.input_date)
         is_system_default = input_date == date.today() and obj.method == FitMethodType.MLE
 
         async with async_db_session() as db:
-            if is_system_default and await ProductFitService._recent_fit_exists(db, obj.model, input_date, obj.method):
+            if is_system_default and await ProductFitService._recent_fit_exists(
+                db,
+                obj.model,
+                input_date,
+                obj.method,
+                product_config_code=obj.product_config_code,
+            ):
                 return
 
-            await ProductFitService._perform_and_save_fit(obj.model, input_date, obj.method, not is_system_default)
+            await ProductFitService._perform_and_save_fit(
+                obj.model,
+                input_date,
+                obj.method,
+                not is_system_default,
+                product_config_code=obj.product_config_code,
+            )
 
     @staticmethod
-    async def _recent_fit_exists(db: AsyncSession, model: str, input_date: date, method: FitMethodType) -> bool:
-        distribution = await fit_product_dao.get_last(db, model, input_date, method)
+    async def _recent_fit_exists(
+        db: AsyncSession,
+        model: str,
+        input_date: date,
+        method: FitMethodType,
+        product_config_code: str | None = None,
+    ) -> bool:
+        distribution = await fit_product_dao.get_last(
+            db,
+            model,
+            input_date,
+            method,
+            product_config_code=product_config_code,
+        )
         if distribution and distribution.created_time:
             days_difference = (datetime.now().date() - distribution.created_time).days
             return days_difference < 7
         return False
 
     @staticmethod
-    async def _perform_and_save_fit(model: str, input_date: date, method: FitMethodType, is_user_input: bool) -> None:
+    async def _perform_and_save_fit(
+        model: str,
+        input_date: date,
+        method: FitMethodType,
+        is_user_input: bool,
+        product_config_code: str | None = None,
+    ) -> None:
         async with async_db_session() as db:
             async with db.begin():
                 try:
-                    tags = await product_strategy_service.model_tag_process(model, input_date)
+                    tags = await product_strategy_service.model_tag_process(
+                        model,
+                        input_date,
+                        product_config_code=product_config_code,
+                    )
                     fit = await ProductFitService.tag_fit(tags, method)
                     distribution_params = convert_to_product_distribution_params(
-                        fit.results, model, input_date, method, is_user_input
+                        fit.results,
+                        model,
+                        product_config_code,
+                        input_date,
+                        method,
+                        is_user_input,
                     )
                     await fit_product_dao.creates(db, distribution_params)
                 except FailureCheckError:
                     lambda_ = await ProductFitService.none_tag_fit(db, model)
                     distribution_param = convert_to_product_exponential_distribution_params(
-                        model, input_date, method, is_user_input, lambda_
+                        model,
+                        product_config_code,
+                        input_date,
+                        method,
+                        is_user_input,
+                        lambda_,
                     )
                     await fit_product_dao.create_model(db, distribution_param)
 
