@@ -10,7 +10,7 @@
 
 from datetime import date
 
-from sqlalchemy import Date, Integer, String
+from sqlalchemy import Date, Float, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.common.model import DataClassBase, id_key
@@ -47,6 +47,7 @@ class FitProduct(DataClassBase):
     bic: Mapped[float | None] = mapped_column(comment='bic')
     ad: Mapped[float | None] = mapped_column(comment='ad')
     optimizer: Mapped[str | None] = mapped_column(String(30), comment='optimizer')
+    scale_a: Mapped[float] = mapped_column(Float, default=1.0, server_default='1.0', comment='缩放因子a (用于R(t)^a放缩)')
     product_config_code: Mapped[str | None] = mapped_column(
         String(64), index=True, default=None, nullable=True, comment='派生码'
     )

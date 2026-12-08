@@ -91,6 +91,7 @@ class CreateProductDistributionParam(SchemaBase):
     bic: float | None = None
     ad: float | None = None
     optimizer: str | None = None
+    scale_a: float = 1.0
 
     source: bool
     industry: str = 'railway'
@@ -124,6 +125,7 @@ class CreatePartDistributionParam(SchemaBase):
     bic: float | None = None
     ad: float | None = None
     optimizer: str | None = None
+    scale_a: float = 1.0
 
     source: bool
     industry: str = 'railway'

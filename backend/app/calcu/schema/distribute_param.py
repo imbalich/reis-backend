@@ -53,6 +53,7 @@ class DistributionParams(SchemaBase):
     bic: float | None = None
     ad: float | None = None
     optimizer: str | None = None
+    scale_a: float = 1.0
 
 
 class ProductPredictInParams(SchemaBase):

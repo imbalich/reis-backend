@@ -10,7 +10,7 @@
 
 from datetime import date
 
-from sqlalchemy import Date, Integer, String
+from sqlalchemy import Date, Float, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.common.model import DataClassBase, id_key
@@ -21,6 +21,7 @@ class FitProduct(DataClassBase):
     """产品级别拟合结果"""
 
     __tablename__ = 'fit_product'
+    __table_args__ = {'extend_existing': True}
 
     id: Mapped[id_key] = mapped_column(init=False)
     group_id: Mapped[str] = mapped_column(String(50), index=True, comment='分组ID')
@@ -47,6 +48,7 @@ class FitProduct(DataClassBase):
     bic: Mapped[float | None] = mapped_column(comment='bic')
     ad: Mapped[float | None] = mapped_column(comment='ad')
     optimizer: Mapped[str | None] = mapped_column(String(30), comment='optimizer')
+    scale_a: Mapped[float] = mapped_column(Float, default=1.0, server_default='1.0', comment='缩放因子a (用于R(t)^a放缩)')
 
     source: Mapped[bool] = mapped_column(Integer, default=False, comment='数据来源,0为系统生成,1为用户输入')
     created_time: Mapped[date] = mapped_column(

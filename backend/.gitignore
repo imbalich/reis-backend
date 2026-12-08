@@ -7,3 +7,7 @@ celerybeat-schedule.*
 test/
 app/degrade/script/
 app/forecast/script/result
+# seven 算法运行时会写出打标/质保 csv，不纳入版本库
+app/forecast/script/data_result/
+app/forecast/script/zhibao/
+app/forecast/script/censor_sample/

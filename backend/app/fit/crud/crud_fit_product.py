@@ -46,7 +46,7 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
             select(self.model)
             .where(self.model.model == model)
             .where(self.model.method == method)
-            .order_by(desc(self.model.created_time))
+            .order_by(desc(self.model.created_time), desc(self.model.id))
         )
         product_config_filter = build_product_config_code_filter(
             self.model.product_config_code, product_config_code
@@ -123,7 +123,7 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
         latest_group_subquery = (
             select(self.model.group_id)
             .where(and_(*base_conditions))
-            .order_by(desc(self.model.created_time))
+            .order_by(desc(self.model.created_time), desc(self.model.id))
             .limit(1)
             .scalar_subquery()
         )
@@ -192,7 +192,7 @@ class CRUDFitProduct(CRUDPlus[FitProduct]):
         latest_group_subquery = (
             select(self.model.group_id)
             .where(and_(*base_conditions))
-            .order_by(desc(self.model.created_time))
+            .order_by(desc(self.model.created_time), desc(self.model.id))
             .limit(1)
             .scalar_subquery()
         )

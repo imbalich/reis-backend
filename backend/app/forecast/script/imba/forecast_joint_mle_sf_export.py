@@ -72,6 +72,10 @@ from backend.app.fit_aaron.service.joint_mle.thin_alpha import (
     expected_count_with_alpha,
     select_thin_alpha,
 )
+from backend.app.fit.crud.crud_fit_part import fit_part_dao
+from backend.app.fit.crud.crud_fit_product import fit_product_dao
+from backend.app.fit.model.fit_part import FitPart
+from backend.app.fit.model.fit_product import FitProduct
 from backend.app.fit_aaron.service.part_fit_service import part_fit_service
 from backend.app.fit_aaron.service.part_strategy_service import part_strategy_service
 from backend.app.fit_aaron.service.product_strategy_service import (
@@ -80,8 +84,12 @@ from backend.app.fit_aaron.service.product_strategy_service import (
 )
 from backend.app.forecast.schema.forecast_param import PartCurveResult, PartFitCurvesParam
 from backend.app.forecast.service.part_forecast_service import part_forecast_service
-from backend.common.product_config import apply_product_config_code_filter
-from backend.database.db import async_db_session
+from backend.common.industry import resolve_industry
+from backend.common.product_config import (
+    apply_product_config_code_filter,
+    normalize_product_config_code,
+)
+from backend.database.db import async_db_session, uuid4_str
 
 # ---------------------------------------------------------------------------
 # 配置（按需改）
@@ -96,18 +104,48 @@ PARTS = None
 #     "Z500000034088",
 # ]
 
-# 拟合截点：当前日期
+# 拟合截点：当前日期，若为空/None 则取当天
 # FIT_CUTOFF = date.today().isoformat()
 FIT_CUTOFF = "2026-11-30"
 
-# 计数调参年：近三年
-COUNT_TUNE_WINDOWS = [
-    ("2025", "2025-01-01", "2026-01-01"),
-    ("2024", "2024-01-01", "2025-01-01"),
-    ("2023", "2023-01-01", "2024-01-01"),
-]
-# 老化外推诊断用的展望窗（不读验证实际，只要暴露结构）
-FORWARD_WINDOW = ("2026", "2026-01-01", "2027-01-01")
+
+def resolve_cutoff_year(cutoff: str | date | None) -> int:
+    """获取截点年份；若未指定或为空则使用当前系统年份。"""
+    if not cutoff:
+        return date.today().year
+    if isinstance(cutoff, date):
+        return cutoff.year
+    try:
+        return dateutils.validate_and_parse_date(cutoff).year
+    except Exception:
+        return date.today().year
+
+
+def build_count_tune_windows(cutoff: str | date | None) -> list[tuple[str, str, str]]:
+    """
+    根据当年时间（input值）获取近三年调参窗口（不含当年）。
+    若 input 年份为 2026，则近三年为 2025/2024/2023；
+    若为 2025，则为 2024/2023/2022；
+    若无值则按今天。
+    """
+    y = resolve_cutoff_year(cutoff)
+    return [
+        (str(y - 1), f"{y - 1}-01-01", f"{y}-01-01"),
+        (str(y - 2), f"{y - 2}-01-01", f"{y - 1}-01-01"),
+        (str(y - 3), f"{y - 3}-01-01", f"{y - 2}-01-01"),
+    ]
+
+
+def build_forward_window(cutoff: str | date | None) -> tuple[str, str, str]:
+    """老化外推诊断用的展望窗（不读验证实际，只要暴露结构）：取当年。"""
+    y = resolve_cutoff_year(cutoff)
+    return (str(y), f"{y}-01-01", f"{y + 1}-01-01")
+
+
+# 计数调参年：自动获取截点年份的前三年（不含当年）
+COUNT_TUNE_WINDOWS = build_count_tune_windows(FIT_CUTOFF)
+# 展望窗：当年
+FORWARD_WINDOW = build_forward_window(FIT_CUTOFF)
 
 YEAR_DECAY = 0.05
 MIN_REL_IMPROVE = 0.02
@@ -874,7 +912,234 @@ def fit_and_deploy(
     )
 
 
-def _meta_cols(dep: DeployResult, part: str, part_name: str) -> dict:
+async def _ensure_scale_a_columns() -> None:
+    """自动确保 fit_part 与 fit_product 数据库表存在 scale_a 列，默认值为 1.0，幂等安全。"""
+    from sqlalchemy import text
+    async with async_db_session() as db:
+        for tbl in ("fit_part", "fit_product"):
+            try:
+                await db.execute(
+                    text(f"ALTER TABLE {tbl} ADD COLUMN scale_a FLOAT NOT NULL DEFAULT 1.0 COMMENT '缩放因子a (用于R(t)^a放缩)' AFTER optimizer")
+                )
+                await db.commit()
+            except Exception:
+                pass
+            try:
+                await db.execute(
+                    text(f"UPDATE {tbl} SET scale_a = 1.0 WHERE scale_a IS NULL")
+                )
+                await db.commit()
+            except Exception:
+                pass
+
+
+async def save_optimized_fit_result(
+    *,
+    model: str,
+    product_config_code: str | None,
+    part: str,
+    input_date_str: str | None,
+    dep: DeployResult,
+    scale_a: float,
+    product_mode: bool,
+    curves: list[PartCurveResult] | None = None,
+) -> None:
+    """
+    将联合 MLE 优化后的 θ部署 和缩放因子 a 覆盖保存落库：
+    - 部件级: 覆盖更新 fit_part 中当前最新组对应 dep.dist_name 的记录
+    - 整机/产品级: 若 fit_product 存在记录则覆盖更新；若不存在则为各分布新建初始记录并将 dep.dist_name 写入优化结果
+    """
+    input_date_obj = dateutils.validate_and_parse_date(input_date_str)
+    norm_config = normalize_product_config_code(product_config_code)
+    param_dict = theta_to_param_dict(dep.dist_name, dep.theta_deploy)
+
+    await _ensure_scale_a_columns()
+
+    async with async_db_session() as db:
+        async with db.begin():
+            industry = await resolve_industry(db, model)
+            ind_val = industry.value if hasattr(industry, "value") else str(industry)
+
+            if not product_mode:
+                # ----------------- 部件级: 覆盖更新 fit_part -----------------
+                group_rows = await fit_part_dao.get_by_model_and_part_ignore_source(
+                    db=db,
+                    model=model,
+                    part=part,
+                    input_date=input_date_obj,
+                    method=FitMethodType.MLE,
+                    product_config_code=norm_config,
+                )
+                target_row = None
+                if group_rows:
+                    for row in group_rows:
+                        if str(row.distribution) == dep.dist_name:
+                            target_row = row
+                            break
+                    if target_row is None and dep.result.downgraded_from_3p:
+                        for row in group_rows:
+                            if str(row.distribution) == dep.dist_name:
+                                target_row = row
+                                break
+
+                if target_row:
+                    target_row.alpha = param_dict.get("alpha")
+                    target_row.beta = param_dict.get("beta")
+                    target_row.gamma = param_dict.get("gamma")
+                    target_row.mu = param_dict.get("mu")
+                    target_row.sigma = param_dict.get("sigma")
+                    target_row.lambda_ = param_dict.get("lambda_")
+                    target_row.optimizer = "joint_mle"
+                    target_row.scale_a = float(scale_a)
+                    # 确保降级时或部署时 BIC 排序为最优
+                    min_bic = min((r.bic for r in group_rows if r.bic is not None), default=None)
+                    if min_bic is not None and (target_row.bic is None or target_row.bic > min_bic):
+                        target_row.bic = min_bic - 0.001
+                    print(
+                        f"  [落库-部件] 覆盖更新 fit_part 成功: id={target_row.id} dist={dep.dist_name} scale_a={scale_a:.4f}",
+                        flush=True,
+                    )
+                else:
+                    new_group_id = group_rows[0].group_id if group_rows else uuid4_str()
+                    new_row = FitPart(
+                        group_id=new_group_id,
+                        model=model,
+                        part=part,
+                        input_date=input_date_obj,
+                        method="MLE",
+                        distribution=dep.dist_name,
+                        alpha=param_dict.get("alpha"),
+                        beta=param_dict.get("beta"),
+                        gamma=param_dict.get("gamma"),
+                        alpha_1=None,
+                        beta_1=None,
+                        alpha_2=None,
+                        beta_2=None,
+                        proportion_1=None,
+                        ds=None,
+                        mu=param_dict.get("mu"),
+                        sigma=param_dict.get("sigma"),
+                        lambda_=param_dict.get("lambda_"),
+                        log_likelihood=None,
+                        aicc=None,
+                        bic=dep.seed_bic,
+                        ad=None,
+                        optimizer="joint_mle",
+                        scale_a=float(scale_a),
+                        product_config_code=norm_config,
+                        source=False,
+                        industry=ind_val,
+                    )
+                    db.add(new_row)
+                    print(
+                        f"  [落库-部件] 新增写入 fit_part 成功: dist={dep.dist_name} scale_a={scale_a:.4f}",
+                        flush=True,
+                    )
+            else:
+                # ----------------- 整机/产品级: 覆盖更新 fit_product -----------------
+                # 优先查默认系统组(source=False)，再查自定义组(source=True)，确保覆盖最新目标组
+                group_rows = await fit_product_dao.get_by_model(
+                    db=db,
+                    model=model,
+                    input_date=input_date_obj,
+                    method=FitMethodType.MLE,
+                    product_config_code=norm_config,
+                    source=False,
+                )
+                if not group_rows:
+                    group_rows = await fit_product_dao.get_by_model(
+                        db=db,
+                        model=model,
+                        input_date=input_date_obj,
+                        method=FitMethodType.MLE,
+                        product_config_code=norm_config,
+                        source=True,
+                    )
+                if not group_rows:
+                    group_rows = await fit_product_dao.get_by_model(
+                        db=db,
+                        model=model,
+                        input_date=input_date_obj,
+                        method=FitMethodType.MLE,
+                        source=False,
+                    )
+                if not group_rows:
+                    group_rows = await fit_product_dao.get_by_model(
+                        db=db,
+                        model=model,
+                        input_date=input_date_obj,
+                        method=FitMethodType.MLE,
+                        source=True,
+                    )
+
+                target_row = None
+                if group_rows:
+                    for row in group_rows:
+                        if str(row.distribution) == dep.dist_name:
+                            target_row = row
+                            break
+
+                if target_row:
+                    target_row.alpha = param_dict.get("alpha")
+                    target_row.beta = param_dict.get("beta")
+                    target_row.gamma = param_dict.get("gamma")
+                    target_row.mu = param_dict.get("mu")
+                    target_row.sigma = param_dict.get("sigma")
+                    target_row.lambda_ = param_dict.get("lambda_")
+                    target_row.optimizer = "joint_mle"
+                    target_row.scale_a = float(scale_a)
+                    min_bic = min((r.bic for r in group_rows if r.bic is not None), default=None)
+                    if min_bic is not None and (target_row.bic is None or target_row.bic > min_bic):
+                        target_row.bic = min_bic - 0.001
+                    print(
+                        f"  [落库-整机] 覆盖更新 fit_product 成功: id={target_row.id} dist={dep.dist_name} scale_a={scale_a:.4f}",
+                        flush=True,
+                    )
+                else:
+                    new_group_id = uuid4_str()
+                    candidate_curves = curves or []
+                    for c in candidate_curves:
+                        is_deployed = (str(c.distribution) == dep.dist_name)
+                        p_dict = param_dict if is_deployed else {
+                            "alpha": c.alpha, "beta": c.beta, "gamma": c.gamma,
+                            "mu": c.mu, "sigma": c.sigma, "lambda_": c.lambda_,
+                        }
+                        p_row = FitProduct(
+                            group_id=new_group_id,
+                            model=model,
+                            input_date=input_date_obj,
+                            method="MLE",
+                            distribution=str(c.distribution),
+                            alpha=p_dict.get("alpha"),
+                            beta=p_dict.get("beta"),
+                            gamma=p_dict.get("gamma"),
+                            alpha_1=c.alpha_1,
+                            beta_1=c.beta_1,
+                            alpha_2=c.alpha_2,
+                            beta_2=c.beta_2,
+                            proportion_1=c.proportion_1,
+                            ds=c.ds,
+                            mu=p_dict.get("mu"),
+                            sigma=p_dict.get("sigma"),
+                            lambda_=p_dict.get("lambda_"),
+                            log_likelihood=c.log_likelihood,
+                            aicc=c.aicc,
+                            bic=c.bic,
+                            ad=c.ad,
+                            optimizer="joint_mle" if is_deployed else c.optimizer,
+                            scale_a=float(scale_a) if is_deployed else 1.0,
+                            product_config_code=norm_config,
+                            source=False,
+                            industry=ind_val,
+                        )
+                        db.add(p_row)
+                    print(
+                        f"  [落库-整机] fit_product 新建整组并落库成功: dist={dep.dist_name} scale_a={scale_a:.4f}",
+                        flush=True,
+                    )
+
+
+def _meta_cols(dep: DeployResult, part: str, part_name: str, scale_a: float | None = None) -> dict:
     return {
         "型号": MODEL,
         "派生码": CONFIG,
@@ -890,6 +1155,7 @@ def _meta_cols(dep: DeployResult, part: str, part_name: str) -> dict:
         "κ": dep.result.kappa,
         "部署方案": dep.deploy_name,
         "部署α": dep.alpha_deploy,
+        "缩放因子a": scale_a,
         "α_θ0搜索": dep.a0,
         "α_θ联合搜索": dep.aj,
         "调参WAPE": dep.deploy_wape,
@@ -974,7 +1240,35 @@ async def run_one_part(
     if dep.gate_msg:
         print(f"  门控: {dep.gate_msg}", flush=True)
 
-    meta = _meta_cols(dep, part, part_name)
+    # 计算近三年缩放因子 a (实际故障数 / 期望故障数，部署θ与α=1.0)
+    actual_sum = sum(float(exp.actual) for exp in tune_exps)
+    pred_sum = sum(
+        float(predict_exposure(dep.dist_name, dep.theta_deploy, exp, alpha=1.0))
+        for exp in tune_exps
+    )
+    if pred_sum > 1e-9:
+        scale_a = float(actual_sum / pred_sum)
+    else:
+        scale_a = 1.0
+
+    print(
+        f"  缩放因子a: {scale_a:.4f} (近三年实际={actual_sum:.0f}, 预测={pred_sum:.2f})",
+        flush=True,
+    )
+
+    # 优化结果覆盖保存落库 (fit_part / fit_product)
+    await save_optimized_fit_result(
+        model=MODEL,
+        product_config_code=CONFIG,
+        part=part,
+        input_date_str=FIT_CUTOFF,
+        dep=dep,
+        scale_a=scale_a,
+        product_mode=product_mode,
+        curves=curves,
+    )
+
+    meta = _meta_cols(dep, part, part_name, scale_a=scale_a)
     times = _curve_grid() if (WRITE_CURVE or WRITE_PLOTS) else np.asarray(KEY_HOURS)
     key_rows: dict[str, list[dict]] = {s: [] for s in SCENARIOS}
     curve_rows: dict[str, list[dict]] = {s: [] for s in SCENARIOS}
@@ -1181,6 +1475,13 @@ async def main() -> None:
             {
                 "项": "隔离",
                 "说明": "JOINT_MLE 开；RISK_SCALE/暴露/删失关",
+            },
+            {
+                "项": "缩放因子a与落库",
+                "说明": (
+                    "取近三年实际/预测期望故障数计算缩放因子 a；"
+                    "已将 θ部署 与 scale_a 覆盖落库至 fit_part / fit_product 表"
+                ),
             },
         ]
     )

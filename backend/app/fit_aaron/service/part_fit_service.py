@@ -166,6 +166,7 @@ class PartFitService:
         async with async_db_session() as db:
             async with db.begin():
                 industry = await resolve_industry(db, model)
+                tags = None
                 try:
                     # Aaron?2026-07-31???????Aaron??????tags
                     # ?????Aaron?????main_new.py????data_result1/data_result_replace???????
@@ -219,6 +220,23 @@ class PartFitService:
                         industry=industry.value,
                     )
                     await fit_part_dao.create(db, distribution_param)
+
+        # 联合 MLE 优化、计算缩放因子 a 并覆盖更新落库 fit_part
+        if tags:
+            try:
+                from backend.app.fit_aaron.service.part_joint_mle_service import (
+                    part_joint_mle_service,
+                )
+                await part_joint_mle_service.optimize_and_save_part_fit(
+                    model=model,
+                    part=part,
+                    input_date=input_date,
+                    tags=tags,
+                    product_config_code=product_config_code,
+                    method=method,
+                )
+            except Exception as e:
+                log.error(f"[联合MLE] {model} {part} 联合优化执行异常: {e}")
 
     @staticmethod
     async def get_by_model_and_part(

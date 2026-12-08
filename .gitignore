@@ -12,3 +12,9 @@ venv/
 report.log
 backend/app/calcu/script/output/
 weibull-dome/
+
+*.tar.gz
+*.tar
+*.zip
+backend/app/forecast/script/imba/*.xlsx
+backend/app/forecast/script/imba/figures/

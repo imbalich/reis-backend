@@ -47,6 +47,7 @@ class PartCurveResult(SchemaBase):
     bic: float | None = None
     ad: float | None = None
     optimizer: str | None = None
+    scale_a: float = 1.0
     source: bool = Field(description="False 为系统生成，True 为按指定截止日期拟合")
 
 
