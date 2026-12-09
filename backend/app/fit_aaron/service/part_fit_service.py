@@ -221,7 +221,7 @@ class PartFitService:
                     )
                     await fit_part_dao.create(db, distribution_param)
 
-        # 联合 MLE 优化、计算缩放因子 a 并覆盖更新落库 fit_part
+        # 联合 MLE 优化，将 θ部署 与部署α(scale_a) 覆盖更新落库 fit_part
         if tags:
             try:
                 from backend.app.fit_aaron.service.part_joint_mle_service import (

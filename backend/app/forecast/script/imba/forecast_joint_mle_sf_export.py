@@ -1240,19 +1240,10 @@ async def run_one_part(
     if dep.gate_msg:
         print(f"  门控: {dep.gate_msg}", flush=True)
 
-    # 计算近三年缩放因子 a (实际故障数 / 期望故障数，部署θ与α=1.0)
-    actual_sum = sum(float(exp.actual) for exp in tune_exps)
-    pred_sum = sum(
-        float(predict_exposure(dep.dist_name, dep.theta_deploy, exp, alpha=1.0))
-        for exp in tune_exps
-    )
-    if pred_sum > 1e-9:
-        scale_a = float(actual_sum / pred_sum)
-    else:
-        scale_a = 1.0
-
+    # scale_a 写入部署α（与「部署方案」口径一致，用于 R(t)^a）
+    scale_a = float(dep.alpha_deploy)
     print(
-        f"  缩放因子a: {scale_a:.4f} (近三年实际={actual_sum:.0f}, 预测={pred_sum:.2f})",
+        f"  缩放因子a(=部署α): {scale_a:g}",
         flush=True,
     )
 
@@ -1479,7 +1470,7 @@ async def main() -> None:
             {
                 "项": "缩放因子a与落库",
                 "说明": (
-                    "取近三年实际/预测期望故障数计算缩放因子 a；"
+                    "scale_a 写入部署α（选型+老化门控后的 alpha_deploy）；"
                     "已将 θ部署 与 scale_a 覆盖落库至 fit_part / fit_product 表"
                 ),
             },

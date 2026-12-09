@@ -20,6 +20,9 @@ from backend.app.fit.schema.fit_param import (
 from backend.app.fit.service.part_fit_service import part_fit_service
 from backend.app.fit_aaron.service.part_fit_service import part_fit_service as part_fit_aaron_service
 from backend.app.fit.service.product_fit_service import product_fit_service
+from backend.app.fit_aaron.service.product_fit_service import (
+    product_fit_service as product_fit_aaron_service,
+)
 from backend.app.task.celery import celery_app
 from backend.common.exception.errors import DataValidationError
 from backend.common.log import log
@@ -119,11 +122,8 @@ async def part_fit_aaron_task(
     method: FitMethodType = FitMethodType.MLE,
     product_config_code: str | None = None,
 ) -> str:
-    """Aaron????????????????"""
+    """Aaron 零部件拟合任务。"""
     try:
-        # Aaron?2026-07-31???Aaron???????????
-        # ?????fit-aaron???????part_fit_task???????????
-        # Aaron 2026-07-31 新增：Aaron 分支复用 fit_aaron.service.part_fit_service，在服务层将 data_result 转成 tags。
         fit_param = CreateFitPartInParam(
             model=model,
             product_config_code=product_config_code,
@@ -137,6 +137,29 @@ async def part_fit_aaron_task(
         return f"Aaron error processing model {model}, part {part}: {exc.msg}"
     except Exception as exc:
         return f"Aaron unexpected error processing model {model}, part {part}: {exc}"
+
+
+@celery_app.task(name="product_fit_aaron_task")
+async def product_fit_aaron_task(
+    model: str,
+    input_date: str,
+    method: FitMethodType = FitMethodType.MLE,
+    product_config_code: str | None = None,
+) -> str:
+    """Aaron 整机拟合任务（打标同零部件非必换件，BOM=1）。"""
+    try:
+        fit_param = CreateFitProductInParam(
+            model=model,
+            product_config_code=product_config_code,
+            input_date=input_date,
+            method=method,
+        )
+        await product_fit_aaron_service.create(obj=fit_param)
+        return f"Aaron product task completed for model: {model}"
+    except DataValidationError as exc:
+        return f"Aaron error processing model {model}: {exc.msg}"
+    except Exception as exc:
+        return f"Aaron unexpected error processing model {model}: {exc}"
 
 
 @celery_app.task()
@@ -179,6 +202,55 @@ async def product_fit_all_task(
     execution_time = time.time() - start_time
     result_summary = (
         f"Task completed in {execution_time:.2f} seconds. "
+        f"Processed {total_dimensions} model-config pairs, "
+        f"{successful_dimensions} successful, "
+        f"{len(problematic_dimensions)} problematic."
+    )
+    if problematic_dimensions:
+        result_summary += f' Problematic pairs: {", ".join(problematic_dimensions)}'
+    return result_summary
+
+
+@celery_app.task(name="product_fit_all_aaron_task")
+async def product_fit_all_aaron_task(
+    input_date: str | None = None,
+    method: FitMethodType = FitMethodType.MLE,
+) -> str:
+    """Aaron 整机全量拟合：按型号+派生码粒度，走 fit_aaron 打标/拟合。"""
+    start_time = time.time()
+    problematic_dimensions: list[str] = []
+    total_dimensions = 0
+    successful_dimensions = 0
+
+    try:
+        dimension_pairs = _get_valid_dimension_pairs(
+            await failure_service.get_product_dimension_pairs()
+        )
+        total_dimensions = len(dimension_pairs)
+
+        for model, product_config_code in dimension_pairs:
+            label = _format_dimension_label(model, product_config_code)
+            try:
+                fit_param = CreateFitProductInParam(
+                    model=model,
+                    product_config_code=product_config_code,
+                    input_date=input_date,
+                    method=method,
+                )
+                await product_fit_aaron_service.create(obj=fit_param)
+                successful_dimensions += 1
+            except DataValidationError as exc:
+                log.error(f"Aaron error processing model-config {label}: {exc.msg}")
+                problematic_dimensions.append(label)
+            except Exception as exc:
+                log.error(f"Aaron unexpected error processing model-config {label}: {exc}")
+                problematic_dimensions.append(label)
+    except Exception as exc:
+        log.error(f"Unexpected Error in product_fit_all_aaron_task: {exc}")
+
+    execution_time = time.time() - start_time
+    result_summary = (
+        f"Aaron product-all completed in {execution_time:.2f} seconds. "
         f"Processed {total_dimensions} model-config pairs, "
         f"{successful_dimensions} successful, "
         f"{len(problematic_dimensions)} problematic."

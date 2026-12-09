@@ -1,25 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-零部件级联合 MLE 优化与缩放因子 a 计算及覆盖落库服务。
+零部件级联合 MLE 优化与部署α落库服务。
 复用 forecast_joint_mle_sf_export 算法：
 1. 取出 Fit_Everything 拟合落库的候选分布，选出 BIC 最优分布；
 2. 联合近三年故障与寿命样本优化 theta 部署；
-3. 计算近三年实际/预测期望故障缩放因子 a；
+3. 将部署方案的部署α写入 scale_a（用于 R(t)^a 放缩）；
 4. 覆盖更新 fit_part 中对应记录，标记 optimizer='joint_mle'，写入 scale_a 并置顶 BIC。
 """
 
 import math
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Sequence
 
 import numpy as np
-from sqlalchemy import desc, func, select, text
+from sqlalchemy import func, select, text
 
 from backend.app.datamanage.model import FailureModel
 from backend.app.fit.crud.crud_fit_part import fit_part_dao
-from backend.app.fit.model.fit_part import FitPart
-from backend.app.fit.schema.fit_param import FitMethodType
+from backend.app.fit.crud.crud_fit_product import fit_product_dao
+from backend.app.fit.schema.fit_param import FitCheckType, FitMethodType
+from backend.app.fit_aaron.service.product_strategy_service import PRODUCT_PART_KEY
 from backend.app.fit_aaron.service.joint_mle import (
     JointMleResult,
     enable_joint_mle,
@@ -328,10 +329,11 @@ def fit_and_deploy(
 async def count_window_failures(
     model: str,
     product_config_code: str | None,
-    part: str,
+    part: str | None,
     start: str,
     end: str,
 ) -> int:
+    """部件按物料码计数；整机(part 为空或整机键)按型号级计数。"""
     async with async_db_session() as db:
         where_list = [
             FailureModel.product_model == model,
@@ -339,8 +341,9 @@ async def count_window_failures(
             FailureModel.manufacturing_date.isnot(None),
             FailureModel.discovery_date >= start,
             FailureModel.discovery_date <= end,
-            FailureModel.fault_material_code == part,
         ]
+        if part and part != PRODUCT_PART_KEY:
+            where_list.append(FailureModel.fault_material_code == part)
         apply_product_config_code_filter(
             where_list, FailureModel.product_config_code, product_config_code
         )
@@ -411,7 +414,7 @@ class PartJointMleService:
         method: FitMethodType = FitMethodType.MLE,
     ) -> DeployResult | None:
         """
-        执行部件级联合 MLE 优化、计算缩放因子 a 并覆盖更新落库 fit_part。
+        执行部件级联合 MLE 优化，将 θ部署 与部署α(scale_a) 覆盖更新落库 fit_part。
         """
         input_date_obj = dateutils.validate_and_parse_date(input_date)
         norm_config = normalize_product_config_code(product_config_code)
@@ -478,17 +481,12 @@ class PartJointMleService:
             forward_exps=forward_exps,
         )
 
-        # 4. 计算近三年缩放因子 a
-        actual_sum = sum(float(exp.actual) for exp in tune_exps)
-        pred_sum = sum(
-            float(predict_exposure(dep.dist_name, dep.theta_deploy, exp, alpha=1.0))
-            for exp in tune_exps
-        )
-        scale_a = float(actual_sum / pred_sum) if pred_sum > 1e-9 else 1.0
+        # 4. scale_a 写入部署α（与导出「部署方案」口径一致）
+        scale_a = float(dep.alpha_deploy)
 
         log.info(
             f"[联合MLE-部件] {model} {part} 部署={dep.deploy_name} dist={dep.dist_name} "
-            f"scale_a={scale_a:.4f} (实际={actual_sum:.0f}, 预测={pred_sum:.2f})"
+            f"scale_a={scale_a:g} (=部署α)"
         )
 
         # 5. 覆盖更新落库 fit_part
@@ -535,5 +533,206 @@ class PartJointMleService:
 
         return dep
 
+    @staticmethod
+    async def optimize_and_save_product_fit(
+        model: str,
+        input_date: date | str,
+        tags: list[list],
+        product_config_code: str | None = None,
+        method: FitMethodType = FitMethodType.MLE,
+    ) -> DeployResult | None:
+        """
+        整机联合 MLE：型号级计数、BOM=1，将 θ部署 与部署α(scale_a) 覆盖更新 fit_product。
+        """
+        input_date_obj = dateutils.validate_and_parse_date(input_date)
+        input_date_str = input_date_obj.isoformat()
+
+        if not tags:
+            log.warning(f"[联合MLE-整机] {model} tags为空，跳过优化")
+            return None
+
+        failures, suspensions = split_tags_to_life_samples(tags)
+        if failures.size == 0:
+            log.warning(f"[联合MLE-整机] {model} 故障样本为0，跳过优化")
+            return None
+
+        async def _load_product_curves(source: bool):
+            async with async_db_session() as db:
+                return list(
+                    await fit_product_dao.get_by_model(
+                        db=db,
+                        model=model,
+                        input_date=input_date_obj,
+                        method=method,
+                        check=FitCheckType.BIC,
+                        source=source,
+                        product_config_code=product_config_code,
+                    )
+                )
+
+        # 指定截止日拟合会写 source=True；取两侧中 created_time 最新的一组
+        candidates = [r for r in (await _load_product_curves(False), await _load_product_curves(True)) if r]
+        if not candidates:
+            log.warning(f"[联合MLE-整机] {model} 未找到基础拟合结果")
+            return None
+        rows = max(
+            candidates,
+            key=lambda rs: max(
+                (getattr(r, "created_time", None) or datetime.min for r in rs)
+            ),
+        )
+
+        curves: list[PartCurveResult] = []
+        for r in rows:
+            curves.append(
+                PartCurveResult(
+                    group_id=str(r.group_id),
+                    model=str(r.model),
+                    product_config_code=getattr(r, "product_config_code", None),
+                    part=PRODUCT_PART_KEY,
+                    input_date=r.input_date,
+                    method=str(r.method),
+                    distribution=str(r.distribution),
+                    alpha=r.alpha,
+                    beta=r.beta,
+                    gamma=r.gamma,
+                    alpha_1=r.alpha_1,
+                    beta_1=r.beta_1,
+                    alpha_2=r.alpha_2,
+                    beta_2=r.beta_2,
+                    proportion_1=r.proportion_1,
+                    ds=r.ds,
+                    mu=r.mu,
+                    sigma=r.sigma,
+                    lambda_=r.lambda_,
+                    log_likelihood=r.log_likelihood,
+                    aicc=r.aicc,
+                    bic=r.bic,
+                    ad=r.ad,
+                    optimizer=r.optimizer,
+                    scale_a=float(getattr(r, "scale_a", 1.0) or 1.0),
+                    source=bool(r.source),
+                )
+            )
+
+        try:
+            bic_curve = part_forecast_service.select_curve(curves)
+        except Exception as exc:
+            log.warning(f"[联合MLE-整机] {model} 无法选出BIC最优曲线: {exc}")
+            return None
+
+        tune_windows = build_count_tune_windows(input_date_str)
+        forward_window = build_forward_window(input_date_str)
+        hours_per_day = await part_forecast_service._hours_per_day(
+            model, product_config_code
+        )
+        online_by_product = await part_forecast_service._product_online_dates1(
+            model, product_config_code
+        )
+
+        tune_exps = await build_part_year_exposures(
+            model,
+            product_config_code,
+            PRODUCT_PART_KEY,
+            tune_windows,
+            hours_per_day=hours_per_day,
+            online_by_product=online_by_product,
+            bom_quantity=1.0,
+        )
+        forward_exps = await build_part_year_exposures(
+            model,
+            product_config_code,
+            PRODUCT_PART_KEY,
+            [forward_window],
+            hours_per_day=hours_per_day,
+            online_by_product=online_by_product,
+            bom_quantity=1.0,
+        )
+
+        enable_joint_mle()
+        dep = fit_and_deploy(
+            bic_curve,
+            curves,
+            failures=failures,
+            suspensions=suspensions,
+            tune_exps=tune_exps,
+            forward_exps=forward_exps,
+        )
+
+        scale_a = float(dep.alpha_deploy)
+        log.info(
+            f"[联合MLE-整机] {model} 部署={dep.deploy_name} dist={dep.dist_name} "
+            f"scale_a={scale_a:g} (=部署α)"
+        )
+
+        param_dict = theta_to_param_dict(dep.dist_name, dep.theta_deploy)
+        await _ensure_scale_a_columns()
+
+        async with async_db_session() as db:
+            async with db.begin():
+                cand_false = list(
+                    await fit_product_dao.get_by_model(
+                        db=db,
+                        model=model,
+                        input_date=input_date_obj,
+                        method=method,
+                        check=FitCheckType.BIC,
+                        source=False,
+                        product_config_code=product_config_code,
+                    )
+                )
+                cand_true = list(
+                    await fit_product_dao.get_by_model(
+                        db=db,
+                        model=model,
+                        input_date=input_date_obj,
+                        method=method,
+                        check=FitCheckType.BIC,
+                        source=True,
+                        product_config_code=product_config_code,
+                    )
+                )
+                save_cands = [r for r in (cand_false, cand_true) if r]
+                group_rows = (
+                    max(
+                        save_cands,
+                        key=lambda rs: max(
+                            (getattr(r, "created_time", None) or datetime.min for r in rs)
+                        ),
+                    )
+                    if save_cands
+                    else []
+                )
+
+                target_row = None
+                for row in group_rows:
+                    if str(row.distribution) == dep.dist_name:
+                        target_row = row
+                        break
+
+                if target_row:
+                    target_row.alpha = param_dict.get("alpha")
+                    target_row.beta = param_dict.get("beta")
+                    target_row.gamma = param_dict.get("gamma")
+                    target_row.mu = param_dict.get("mu")
+                    target_row.sigma = param_dict.get("sigma")
+                    target_row.lambda_ = param_dict.get("lambda_")
+                    target_row.optimizer = "joint_mle"
+                    target_row.scale_a = float(scale_a)
+                    min_bic = min(
+                        (r.bic for r in group_rows if r.bic is not None), default=None
+                    )
+                    if min_bic is not None and (
+                        target_row.bic is None or target_row.bic > min_bic
+                    ):
+                        target_row.bic = min_bic - 0.001
+                    log.info(
+                        f"[联合MLE-整机] 覆盖更新 fit_product 成功: id={target_row.id} "
+                        f"dist={dep.dist_name} scale_a={scale_a:g} group={target_row.group_id}"
+                    )
+
+        return dep
+
 
 part_joint_mle_service: PartJointMleService = PartJointMleService()
+
