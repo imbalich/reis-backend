@@ -94,19 +94,18 @@ from backend.database.db import async_db_session, uuid4_str
 # ---------------------------------------------------------------------------
 # 配置（按需改）
 # ---------------------------------------------------------------------------
-MODEL = "YJ277B" #277B
-# CONFIG = "PS00"  # 整机可留 None（不按派生码过滤）；部件建议显式填
-CONFIG = None
+MODEL = "YJ105A" #277B
+CONFIG = "PS00"  # 整机可留 None（不按派生码过滤）；部件建议显式填
+# CONFIG = None
 # PARTS = None / [] → 整机；给物料码列表 → 按部件跑
-PARTS = None
-# PARTS = [
-#     "CNR0000308153",
-#     "Z500000034088",
-# ]
+# PARTS = None
+PARTS = [
+    "Z500000034232",
+]
 
 # 拟合截点：当前日期，若为空/None 则取当天
-# FIT_CUTOFF = date.today().isoformat()
-FIT_CUTOFF = "2026-11-30"
+FIT_CUTOFF = date.today().isoformat()
+# FIT_CUTOFF = "2026-11-30"
 
 
 def resolve_cutoff_year(cutoff: str | date | None) -> int:
@@ -163,15 +162,18 @@ AGING_PRED_OVER_EXPOSURE_MAX = 1.5
 AGING_PRED_YOY_MIN = 0.20
 
 # 年工时：3960 h/年；关键点 = 年 × HOURS_PER_YEAR
-HOURS_PER_YEAR = 6000.0
-KEY_YEARS = [30, 40]
+HOURS_PER_YEAR = 3960
+KEY_YEARS = [12, 15]
 KEY_HOURS = [y * HOURS_PER_YEAR for y in KEY_YEARS]  # 71280 / 79200 / 118800
 KEY_YEAR_LABELS = [f"{y}年" for y in KEY_YEARS]
-# 标注偏移（像素）：18年与20年较近，上下+左右错开避免重叠
+KEY_RUN_YEAR_LABELS = [f"运行时长：{y}年" for y in KEY_YEARS]
+# 标注偏移（像素）：关键年点上下+左右错开避免重叠
 KEY_ANNOT_OFFSETS = [(-52, 14), (10, -28), (10, 14)]
+# 百万小时故障次数：FPMH = HF * 1000000
+FPMH_SCALE = 1_000_000.0
 
 # 曲线网格：0 ~ CURVE_MAX_HOURS，步长 CURVE_STEP_HOURS（含端点与 KEY_HOURS）
-CURVE_MAX_HOURS = 250_000.0
+CURVE_MAX_HOURS = 150_000.0
 CURVE_STEP_HOURS = 1_000.0
 WRITE_CURVE = True
 WRITE_PLOTS = True
@@ -520,8 +522,23 @@ def _apply_font(ax) -> None:
             text.set_fontproperties(_FONT_PROP)
 
 
-def _key_point_label(metric: str, th: float, yv: float, year: str) -> str:
-    return f"{year}\n{th / 10000:.2f}万h\n{metric}={yv:.4g}"
+def _key_point_label(
+    metric: str,
+    th: float,
+    yv: float,
+    year: str,
+    *,
+    show_hours: bool = True,
+    value_fmt: str | None = None,
+    value_suffix: str = "",
+) -> str:
+    if value_fmt is None:
+        val = f"{metric}={yv:.4g}{value_suffix}"
+    else:
+        val = f"{metric}={yv:{value_fmt}}{value_suffix}"
+    if show_hours:
+        return f"{year}\n{th / 10000:.2f}万h\n{val}"
+    return f"{year}\n{val}"
 
 
 def _annotate_key_points(
@@ -531,6 +548,9 @@ def _annotate_key_points(
     key_hours: list[float],
     key_vals: list[float],
     year_labels: list[str],
+    show_hours: bool = True,
+    value_fmt: str | None = None,
+    value_suffix: str = "",
 ) -> None:
     for i, (th, yv) in enumerate(zip(key_hours, key_vals)):
         year = year_labels[i] if i < len(year_labels) else ""
@@ -542,7 +562,15 @@ def _annotate_key_points(
         ax.axvline(th, color="#999999", linestyle="--", linewidth=0.8, alpha=0.7)
         ax.scatter([th], [yv], color="#d62728", zorder=5, s=36)
         ax.annotate(
-            _key_point_label(metric, float(th), float(yv), year),
+            _key_point_label(
+                metric,
+                float(th),
+                float(yv),
+                year,
+                show_hours=show_hours,
+                value_fmt=value_fmt,
+                value_suffix=value_suffix,
+            ),
             xy=(th, yv),
             xytext=(ox, oy),
             textcoords="offset points",
@@ -563,6 +591,25 @@ def _annotate_key_points(
             },
             zorder=6,
         )
+
+
+def _max_type3_run_hours(
+    failures: np.ndarray | None,
+    suspensions: np.ndarray | None,
+) -> float | None:
+    """三型删失样本（故障+右删失）中的最大运行小时。"""
+    chunks: list[np.ndarray] = []
+    if failures is not None and np.size(failures) > 0:
+        chunks.append(np.asarray(failures, dtype=float).ravel())
+    if suspensions is not None and np.size(suspensions) > 0:
+        chunks.append(np.asarray(suspensions, dtype=float).ravel())
+    if not chunks:
+        return None
+    arr = np.concatenate(chunks)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return None
+    return float(np.max(arr))
 
 
 def _adaptive_prob_ylim(y: np.ndarray, *, for_sf: bool = False) -> tuple[float, float]:
@@ -601,6 +648,11 @@ def _save_one_curve_plot(
     key_vals: list[float],
     year_labels: list[str],
     ylim: tuple[float, float] | None = None,
+    show_hours: bool = True,
+    value_fmt: str | None = None,
+    value_suffix: str = "",
+    max_run_hours: float | None = None,
+    file_metric: str | None = None,
 ) -> None:
     fig, ax = plt.subplots(figsize=(10, 6))
     ax.plot(times, y, color=color, linewidth=1.8, label=f"{metric}(t)")
@@ -610,7 +662,34 @@ def _save_one_curve_plot(
         key_hours=key_hours,
         key_vals=key_vals,
         year_labels=year_labels,
+        show_hours=show_hours,
+        value_fmt=value_fmt,
+        value_suffix=value_suffix,
     )
+    if max_run_hours is not None and np.isfinite(max_run_hours) and max_run_hours > 0:
+        ax.axvline(
+            float(max_run_hours),
+            color="#d62728",
+            linestyle="-",
+            linewidth=1.6,
+            alpha=0.9,
+            label="当前最大运行时间",
+            zorder=4,
+        )
+        y_lo, y_hi = ax.get_ylim() if ylim is None else ylim
+        y_text = y_lo + 0.92 * (y_hi - y_lo)
+        ax.annotate(
+            "当前最大运行时间",
+            xy=(float(max_run_hours), y_text),
+            xytext=(8, 0),
+            textcoords="offset points",
+            fontsize=8,
+            color="#d62728",
+            fontproperties=_FONT_PROP,
+            ha="left",
+            va="center",
+            zorder=6,
+        )
     ax.set_xlabel("运行小时 t (h)")
     ax.set_ylabel(ylabel)
     ax.set_title(f"{metric} — {title_base}")
@@ -620,8 +699,11 @@ def _save_one_curve_plot(
     ax.legend()
     _apply_font(ax)
     fig.tight_layout()
-    fig.savefig(out_dir / f"{part}_{metric}.png", dpi=160)
+    out_name = f"{part}_{file_metric or metric}.png"
+    out_path = out_dir / out_name
+    fig.savefig(out_path, dpi=160)
     plt.close(fig)
+    print(f"    已保存图: {out_path}", flush=True)
 
 
 def save_reliability_plots(
@@ -642,13 +724,19 @@ def save_reliability_plots(
     key_pdf: list[float],
     key_hf: list[float],
     key_cdf: list[float],
+    max_run_hours: float | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    title_base = f"{MODEL} {part}"
+    title_full = f"{MODEL} {part}"
     if part_name:
-        title_base += f" ({part_name})"
-    title_base += f" | {scenario} | {dist_name} α={alpha:g}"
+        title_full += f" ({part_name})"
+    title_full += f" | {scenario} | {dist_name} α={alpha:g}"
+    # HF/CDF：标题去掉「部署方案|分布」段
+    title_simple = f"{MODEL} {part}"
+    if part_name:
+        title_simple += f" ({part_name})"
     years = list(KEY_YEAR_LABELS)
+    run_years = list(KEY_RUN_YEAR_LABELS)
 
     _save_one_curve_plot(
         out_dir=out_dir,
@@ -656,7 +744,7 @@ def save_reliability_plots(
         metric="SF",
         ylabel="可靠度 SF(t)",
         color="#9467bd",
-        title_base=title_base,
+        title_base=title_full,
         times=times,
         y=sf,
         key_hours=key_hours,
@@ -670,39 +758,56 @@ def save_reliability_plots(
         metric="PDF",
         ylabel="概率密度 PDF(t)",
         color="#ff7f0e",
-        title_base=title_base,
+        title_base=title_full,
         times=times,
         y=pdf,
         key_hours=key_hours,
         key_vals=key_pdf,
         year_labels=years,
     )
+
+    # HF → FPMH = HF * 1000000，保留4位小数展示
+    fpmh = np.asarray(hf, dtype=float) * FPMH_SCALE
+    key_fpmh = [float(v) * FPMH_SCALE for v in key_hf]
     _save_one_curve_plot(
         out_dir=out_dir,
         part=part,
-        metric="HF",
-        ylabel="失效率 HF(t)",
+        metric="FPMH",
+        ylabel="百万小时故障次数 FPMH",
         color="#1f77b4",
-        title_base=title_base,
+        title_base=title_simple,
         times=times,
-        y=hf,
+        y=fpmh,
         key_hours=key_hours,
-        key_vals=key_hf,
-        year_labels=years,
+        key_vals=key_fpmh,
+        year_labels=run_years,
+        show_hours=False,
+        value_fmt=".4f",
+        max_run_hours=max_run_hours,
+        file_metric="HF",
     )
+
+    # CDF → 故障占比（百分比，一位小数）
+    cdf_pct = np.asarray(cdf, dtype=float) * 100.0
+    key_cdf_pct = [float(v) * 100.0 for v in key_cdf]
+    y0, y1 = _adaptive_prob_ylim(cdf, for_sf=False)
     _save_one_curve_plot(
         out_dir=out_dir,
         part=part,
-        metric="CDF",
-        ylabel="累积失效概率 CDF(t)",
+        metric="故障占比",
+        ylabel="故障占比",
         color="#2ca02c",
-        title_base=title_base,
+        title_base=title_simple,
         times=times,
-        y=cdf,
+        y=cdf_pct,
         key_hours=key_hours,
-        key_vals=key_cdf,
+        key_vals=key_cdf_pct,
         year_labels=years,
-        ylim=_adaptive_prob_ylim(cdf, for_sf=False),
+        ylim=(y0 * 100.0, y1 * 100.0),
+        show_hours=False,
+        value_fmt=".1f",
+        value_suffix="%",
+        file_metric="CDF",
     )
 
 
@@ -1204,8 +1309,10 @@ async def run_one_part(
     )
 
     failures, suspensions = split_tags_to_life_samples(tags)
+    max_run_hours = _max_type3_run_hours(failures, suspensions)
     print(
-        f"  寿命样本: failure={failures.size} suspension={suspensions.size} BOM={bom:g}",
+        f"  寿命样本: failure={failures.size} suspension={suspensions.size} BOM={bom:g}"
+        f" 最大运行小时={max_run_hours if max_run_hours is not None else 'NA'}",
         flush=True,
     )
 
@@ -1334,6 +1441,7 @@ async def run_one_part(
                 key_pdf=key_pdf,
                 key_hf=key_hf,
                 key_cdf=key_cdf,
+                max_run_hours=max_run_hours,
             )
             print(f"  图 → {out_dir}", flush=True)
 
