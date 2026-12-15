@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 from datetime import date, timedelta
-from pathlib import Path
+# from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -13,39 +13,39 @@ from backend.app.fit_aaron.service.aaron_data_process_service import (
 )
 from backend.app.fit_aaron.service.aaron_tag_adapter import data_result_to_tags
 from backend.common.despatch_offset import NEW_BUILD_DESPATCH_OFFSET_DAYS
-from backend.common.log import log
+# from backend.common.log import log
 
 
 # Aaron于2026-07-17新增：Aaron部件级数据处理编排服务
 # 新增原因：客户后端DAO返回的是对象列表，本地main_new.py处理函数接收的是DataFrame
 # 新增作用：负责“数据库对象 -> DataFrame -> data_result -> tags”的完整适配，不改威布尔拟合函数
 
-_DATA_RESULT_OUTPUT_DIR = (
-    Path(__file__).resolve().parents[2] / "forecast" / "script" / "data_result"
-)
+# _DATA_RESULT_OUTPUT_DIR = (
+#     Path(__file__).resolve().parents[2] / "forecast" / "script" / "data_result"
+# )
 # fault_day_1 <= 0 时抬到的最短日历天数，再按产品 year_days/avg_worktime 换算 fault_time_1。
 MIN_FAULT_DAY = 8
 
 
-def _export_data_result_csv(
-    data_result: pd.DataFrame,
-    *,
-    model: str,
-    part: str,
-    input_date: date,
-    suffix: str,
-) -> None:
-    """将打标中间表 data_result 写到 forecast/script/data_result/<型号>/。"""
-    if data_result is None or data_result.empty:
-        return
-    output_dir = _DATA_RESULT_OUTPUT_DIR / str(model).strip()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    file_name = (
-        f"data_result_{suffix}_{model}_{part}_{input_date.isoformat()}.csv"
-    )
-    output_path = output_dir / file_name
-    data_result.to_csv(output_path, index=False, encoding="utf_8_sig")
-    log.info("[Aaron打标] 已导出 data_result({}) {}", suffix, output_path)
+# def _export_data_result_csv(
+#     data_result: pd.DataFrame,
+#     *,
+#     model: str,
+#     part: str,
+#     input_date: date,
+#     suffix: str,
+# ) -> None:
+#     """将打标中间表 data_result 写到 forecast/script/data_result/<型号>/。"""
+#     if data_result is None or data_result.empty:
+#         return
+#     output_dir = _DATA_RESULT_OUTPUT_DIR / str(model).strip()
+#     output_dir.mkdir(parents=True, exist_ok=True)
+#     file_name = (
+#         f"data_result_{suffix}_{model}_{part}_{input_date.isoformat()}.csv"
+#     )
+#     output_path = output_dir / file_name
+#     data_result.to_csv(output_path, index=False, encoding="utf_8_sig")
+#     log.info("[Aaron打标] 已导出 data_result({}) {}", suffix, output_path)
 
 
 class AaronPartDataService:
@@ -110,49 +110,49 @@ class AaronPartDataService:
         # Aaron于2026-07-21新增：临时调试日志，观察data_result生成质量
         # 新增原因：必换件样本中Aaron页面只出现Exponential_1P，需要确认failure是否在data_result阶段丢失
         # 新增作用：在Celery/后端PowerShell窗口输出行数、状态分布、有效寿命数量，便于定位字段映射或过滤问题
-        print(f'[AaronDebug] model={model}, part={part}')
-        print(f'[AaronDebug] replace_branch={not replace_df.empty}')
-        print(f'[AaronDebug] data_result_rows_before_filter={len(data_result)}')
-        if not data_result.empty:
-            if 'state_1' in data_result.columns:
-                print(f'[AaronDebug] data_result_state_count={data_result["state_1"].value_counts(dropna=False).to_dict()}')
-                failure_rows = data_result[data_result['state_1'] == 'failure']
-                debug_cols = [
-                    col for col in [
-                        'identifier', 'identifier_index', 'life_cycle_time',
-                        'fault_1', 'fault_day_1', 'fault_time_1', 'state_1',
-                    ] if col in failure_rows.columns
-                ]
-                print(f'[AaronDebug] failure_rows_before_filter={failure_rows[debug_cols].to_dict("records")}')
-            if 'fault_time_1' in data_result.columns:
-                print(f'[AaronDebug] fault_time_null_count={int(data_result["fault_time_1"].isna().sum())}')
-                print(f'[AaronDebug] fault_time_positive_count={int((data_result["fault_time_1"] > 0).sum())}')
-                print(f'[AaronDebug] fault_time_non_positive_count={int((data_result["fault_time_1"] <= 0).sum())}')
+        # print(f'[AaronDebug] model={model}, part={part}')
+        # print(f'[AaronDebug] replace_branch={not replace_df.empty}')
+        # print(f'[AaronDebug] data_result_rows_before_filter={len(data_result)}')
+        # if not data_result.empty:
+        #     if 'state_1' in data_result.columns:
+        #         print(f'[AaronDebug] data_result_state_count={data_result["state_1"].value_counts(dropna=False).to_dict()}')
+        #         failure_rows = data_result[data_result['state_1'] == 'failure']
+        #         debug_cols = [
+        #             col for col in [
+        #                 'identifier', 'identifier_index', 'life_cycle_time',
+        #                 'fault_1', 'fault_day_1', 'fault_time_1', 'state_1',
+        #             ] if col in failure_rows.columns
+        #         ]
+        #         print(f'[AaronDebug] failure_rows_before_filter={failure_rows[debug_cols].to_dict("records")}')
+        #     if 'fault_time_1' in data_result.columns:
+        #         print(f'[AaronDebug] fault_time_null_count={int(data_result["fault_time_1"].isna().sum())}')
+        #         print(f'[AaronDebug] fault_time_positive_count={int((data_result["fault_time_1"] > 0).sum())}')
+        #         print(f'[AaronDebug] fault_time_non_positive_count={int((data_result["fault_time_1"] <= 0).sum())}')
 
         # 过滤前：完整处理结果；过滤后：进入 tags 的有效寿命样本（对齐 demo 写出习惯）
-        _export_data_result_csv(
-            data_result,
-            model=model,
-            part=part,
-            input_date=input_date,
-            suffix="before_filter",
-        )
+        # _export_data_result_csv(
+        #     data_result,
+        #     model=model,
+        #     part=part,
+        #     input_date=input_date,
+        #     suffix="before_filter",
+        # )
         data_result = clamp_non_positive_fault_days(data_result, product_df)
         if not data_result.empty and 'fault_time_1' in data_result.columns:
             data_result = data_result[data_result['fault_time_1'] > 0]
-        _export_data_result_csv(
-            data_result,
-            model=model,
-            part=part,
-            input_date=input_date,
-            suffix="after_filter",
-        )
+        # _export_data_result_csv(
+        #     data_result,
+        #     model=model,
+        #     part=part,
+        #     input_date=input_date,
+        #     suffix="after_filter",
+        # )
 
         tags = data_result_to_tags(data_result)
-        print(f'[AaronDebug] data_result_rows_after_filter={len(data_result)}')
-        print(f'[AaronDebug] tags_count={len(tags)}')
-        print(f'[AaronDebug] tags_failure_count={sum(1 for item in tags if item[-1] == "failure")}')
-        print(f'[AaronDebug] tags_suspense_count={sum(1 for item in tags if item[-1] == "suspense")}')
+        # print(f'[AaronDebug] data_result_rows_after_filter={len(data_result)}')
+        # print(f'[AaronDebug] tags_count={len(tags)}')
+        # print(f'[AaronDebug] tags_failure_count={sum(1 for item in tags if item[-1] == "failure")}')
+        # print(f'[AaronDebug] tags_suspense_count={sum(1 for item in tags if item[-1] == "suspense")}')
 
         return tags
 

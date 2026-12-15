@@ -94,14 +94,14 @@ from backend.database.db import async_db_session, uuid4_str
 # ---------------------------------------------------------------------------
 # 配置（按需改）
 # ---------------------------------------------------------------------------
-MODEL = "YJ105A" #277B
+MODEL = "YJ302A" #277B
 CONFIG = "PS00"  # 整机可留 None（不按派生码过滤）；部件建议显式填
 # CONFIG = None
 # PARTS = None / [] → 整机；给物料码列表 → 按部件跑
-# PARTS = None
-PARTS = [
-    "Z500000034232",
-]
+PARTS = None
+# PARTS = [
+#     "Z500000102617",
+# ]
 
 # 拟合截点：当前日期，若为空/None 则取当天
 FIT_CUTOFF = date.today().isoformat()
@@ -162,8 +162,8 @@ AGING_PRED_OVER_EXPOSURE_MAX = 1.5
 AGING_PRED_YOY_MIN = 0.20
 
 # 年工时：3960 h/年；关键点 = 年 × HOURS_PER_YEAR
-HOURS_PER_YEAR = 3960
-KEY_YEARS = [12, 15]
+HOURS_PER_YEAR = 3600
+KEY_YEARS = [12, 15, 30]
 KEY_HOURS = [y * HOURS_PER_YEAR for y in KEY_YEARS]  # 71280 / 79200 / 118800
 KEY_YEAR_LABELS = [f"{y}年" for y in KEY_YEARS]
 KEY_RUN_YEAR_LABELS = [f"运行时长：{y}年" for y in KEY_YEARS]
@@ -171,6 +171,8 @@ KEY_RUN_YEAR_LABELS = [f"运行时长：{y}年" for y in KEY_YEARS]
 KEY_ANNOT_OFFSETS = [(-52, 14), (10, -28), (10, 14)]
 # 百万小时故障次数：FPMH = HF * 1000000
 FPMH_SCALE = 1_000_000.0
+# SF 图标注：可靠度达到该水平时对应的运行小时
+SF_TARGET = 0.9
 
 # 曲线网格：0 ~ CURVE_MAX_HOURS，步长 CURVE_STEP_HOURS（含端点与 KEY_HOURS）
 CURVE_MAX_HOURS = 150_000.0
@@ -508,6 +510,40 @@ def compute_metrics_at(
     return float(sf[0]), float(hf[0]), float(cdf[0]), float(pdf[0])
 
 
+def time_at_sf_level(
+    times: np.ndarray,
+    sf: np.ndarray,
+    target: float = SF_TARGET,
+) -> float | None:
+    """
+    在已校准的 SF(t) 曲线上插值求 SF=target 对应的运行小时。
+    SF 随 t 递减；若全程高于 target 或数据不足则返回 None。
+    """
+    t = np.asarray(times, dtype=float)
+    s = np.asarray(sf, dtype=float)
+    mask = np.isfinite(t) & np.isfinite(s)
+    t = t[mask]
+    s = s[mask]
+    if t.size < 2:
+        return None
+    order = np.argsort(t)
+    t = t[order]
+    s = np.clip(s[order], 0.0, 1.0)
+    if float(s[0]) < float(target):
+        return float(t[0])
+    if float(s[-1]) > float(target):
+        return None
+    for i in range(t.size - 1):
+        s0, s1 = float(s[i]), float(s[i + 1])
+        if (s0 >= target >= s1) or (s0 <= target <= s1):
+            if abs(s1 - s0) < 1e-15:
+                return float(t[i])
+            w = (float(target) - s0) / (s1 - s0)
+            return float(t[i] + w * (float(t[i + 1]) - float(t[i])))
+    return None
+
+
+
 def _apply_font(ax) -> None:
     if _FONT_PROP is None:
         return
@@ -652,6 +688,7 @@ def _save_one_curve_plot(
     value_fmt: str | None = None,
     value_suffix: str = "",
     max_run_hours: float | None = None,
+    sf_target_mark: tuple[float, float] | None = None,
     file_metric: str | None = None,
 ) -> None:
     fig, ax = plt.subplots(figsize=(10, 6))
@@ -690,6 +727,47 @@ def _save_one_curve_plot(
             va="center",
             zorder=6,
         )
+    if sf_target_mark is not None:
+        t_sf, sf_level = float(sf_target_mark[0]), float(sf_target_mark[1])
+        if np.isfinite(t_sf) and t_sf >= 0 and np.isfinite(sf_level):
+            years = t_sf / float(HOURS_PER_YEAR) if HOURS_PER_YEAR else float("nan")
+            ax.axhline(
+                sf_level,
+                color="#2ca02c",
+                linestyle="--",
+                linewidth=1.0,
+                alpha=0.8,
+                zorder=3,
+            )
+            ax.axvline(
+                t_sf,
+                color="#2ca02c",
+                linestyle="--",
+                linewidth=1.0,
+                alpha=0.8,
+                label=f"SF={sf_level:g}",
+                zorder=3,
+            )
+            ax.scatter([t_sf], [sf_level], color="#2ca02c", zorder=5, s=42)
+            ax.annotate(
+                f"SF={sf_level:g}\nt={t_sf:.0f} h\n运行时长：{years:.1f}年",
+                xy=(t_sf, sf_level),
+                xytext=(12, -28),
+                textcoords="offset points",
+                fontsize=8,
+                color="#2ca02c",
+                fontproperties=_FONT_PROP,
+                ha="left",
+                va="top",
+                arrowprops={"arrowstyle": "-", "color": "#2ca02c", "lw": 0.7},
+                bbox={
+                    "boxstyle": "round,pad=0.2",
+                    "facecolor": "white",
+                    "edgecolor": "none",
+                    "alpha": 0.8,
+                },
+                zorder=6,
+            )
     ax.set_xlabel("运行小时 t (h)")
     ax.set_ylabel(ylabel)
     ax.set_title(f"{metric} — {title_base}")
@@ -738,6 +816,20 @@ def save_reliability_plots(
     years = list(KEY_YEAR_LABELS)
     run_years = list(KEY_RUN_YEAR_LABELS)
 
+    t_sf_target = time_at_sf_level(times, sf, SF_TARGET)
+    sf_mark = (t_sf_target, float(SF_TARGET)) if t_sf_target is not None else None
+    if t_sf_target is not None:
+        print(
+            f"    SF={SF_TARGET:g} → t={t_sf_target:.2f} h "
+            f"({t_sf_target / float(HOURS_PER_YEAR):.2f} 年)",
+            flush=True,
+        )
+    else:
+        print(
+            f"    SF={SF_TARGET:g}：在 [0, {float(CURVE_MAX_HOURS):.0f}] h 内未穿越",
+            flush=True,
+        )
+
     _save_one_curve_plot(
         out_dir=out_dir,
         part=part,
@@ -751,6 +843,7 @@ def save_reliability_plots(
         key_vals=key_sf,
         year_labels=years,
         ylim=_adaptive_prob_ylim(sf, for_sf=True),
+        sf_target_mark=sf_mark,
     )
     _save_one_curve_plot(
         out_dir=out_dir,

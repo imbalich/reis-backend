@@ -14,6 +14,7 @@ from datetime import date, datetime
 from typing import Sequence
 
 import numpy as np
+import pandas as pd
 from sqlalchemy import func, select, text
 
 from backend.app.datamanage.model import FailureModel
@@ -231,6 +232,69 @@ class DeployResult:
     aj: float
 
 
+def _finite_or_none(v) -> float | None:
+    if v is None:
+        return None
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x):
+        return None
+    return x
+
+
+def fit_everything_results_to_curves(
+    fit_results: pd.DataFrame,
+    *,
+    model: str,
+    part: str,
+    input_date: date,
+    product_config_code: str | None = None,
+) -> list[PartCurveResult]:
+    """把 Fit_Everything.results 转成 PartCurveResult，供内存联合 MLE 使用。"""
+    curves: list[PartCurveResult] = []
+    for _, row in fit_results.iterrows():
+        dist = str(row.get("Distribution", "")).strip()
+        if not dist:
+            continue
+        curves.append(
+            PartCurveResult(
+                group_id=f"mem-{model}-{part}-{input_date.isoformat()}",
+                model=model,
+                product_config_code=product_config_code,
+                part=part,
+                input_date=input_date,
+                method="MLE",
+                distribution=dist,
+                alpha=_finite_or_none(row.get("Alpha")),
+                beta=_finite_or_none(row.get("Beta")),
+                gamma=_finite_or_none(row.get("Gamma")),
+                alpha_1=_finite_or_none(row.get("Alpha 1")),
+                beta_1=_finite_or_none(row.get("Beta 1")),
+                alpha_2=_finite_or_none(row.get("Alpha 2")),
+                beta_2=_finite_or_none(row.get("Beta 2")),
+                proportion_1=_finite_or_none(row.get("Proportion 1")),
+                ds=_finite_or_none(row.get("DS")),
+                mu=_finite_or_none(row.get("Mu")),
+                sigma=_finite_or_none(row.get("Sigma")),
+                lambda_=_finite_or_none(row.get("Lambda")),
+                log_likelihood=_finite_or_none(row.get("Log-likelihood")),
+                aicc=_finite_or_none(row.get("AICc")),
+                bic=_finite_or_none(row.get("BIC")),
+                ad=_finite_or_none(row.get("AD")),
+                optimizer=None,
+                source=True,
+            )
+        )
+    return curves
+
+
 def fit_and_deploy(
     curve: PartCurveResult,
     curves: list[PartCurveResult],
@@ -405,6 +469,83 @@ async def _ensure_scale_a_columns() -> None:
 
 class PartJointMleService:
     @staticmethod
+    async def optimize_part_fit_in_memory(
+        model: str,
+        part: str,
+        input_date: date | str,
+        tags: list[list],
+        curves: list[PartCurveResult],
+        product_config_code: str | None = None,
+    ) -> DeployResult | None:
+        """
+        部件级联合 MLE（内存）：返回部署方案 DeployResult，不读写 fit_part。
+        供科学库存测试口径 / 诊断脚本复用。
+        """
+        input_date_obj = dateutils.validate_and_parse_date(input_date)
+        norm_config = normalize_product_config_code(product_config_code)
+        input_date_str = input_date_obj.isoformat()
+
+        if not tags:
+            log.warning(f"[联合MLE-内存] {model} {part} tags为空，跳过优化")
+            return None
+        if not curves:
+            log.warning(f"[联合MLE-内存] {model} {part} 候选曲线为空，跳过优化")
+            return None
+
+        failures, suspensions = split_tags_to_life_samples(tags)
+        if failures.size == 0:
+            log.warning(f"[联合MLE-内存] {model} {part} 故障样本为0，跳过优化")
+            return None
+
+        try:
+            bic_curve = part_forecast_service.select_curve(curves)
+        except Exception as exc:
+            log.warning(f"[联合MLE-内存] {model} {part} 无法选出BIC最优曲线: {exc}")
+            return None
+
+        tune_windows = build_count_tune_windows(input_date_str)
+        forward_window = build_forward_window(input_date_str)
+        hours_per_day = await part_forecast_service._hours_per_day(model, norm_config)
+        online_by_product = await part_forecast_service._product_online_dates1(
+            model, norm_config
+        )
+        bom = float(await part_forecast_service._bom_quantity(model, norm_config, part))
+
+        tune_exps = await build_part_year_exposures(
+            model,
+            norm_config,
+            part,
+            tune_windows,
+            hours_per_day=hours_per_day,
+            online_by_product=online_by_product,
+            bom_quantity=bom,
+        )
+        forward_exps = await build_part_year_exposures(
+            model,
+            norm_config,
+            part,
+            [forward_window],
+            hours_per_day=hours_per_day,
+            online_by_product=online_by_product,
+            bom_quantity=bom,
+        )
+
+        enable_joint_mle()
+        dep = fit_and_deploy(
+            bic_curve,
+            curves,
+            failures=failures,
+            suspensions=suspensions,
+            tune_exps=tune_exps,
+            forward_exps=forward_exps,
+        )
+        log.info(
+            f"[联合MLE-内存] {model} {part} 部署={dep.deploy_name} dist={dep.dist_name} "
+            f"scale_a={float(dep.alpha_deploy):g} (=部署α，不落库)"
+        )
+        return dep
+
+    @staticmethod
     async def optimize_and_save_part_fit(
         model: str,
         part: str,
@@ -418,15 +559,9 @@ class PartJointMleService:
         """
         input_date_obj = dateutils.validate_and_parse_date(input_date)
         norm_config = normalize_product_config_code(product_config_code)
-        input_date_str = input_date_obj.isoformat()
 
         if not tags:
             log.warning(f"[联合MLE] {model} {part} tags为空，跳过优化")
-            return None
-
-        failures, suspensions = split_tags_to_life_samples(tags)
-        if failures.size == 0:
-            log.warning(f"[联合MLE] {model} {part} 故障样本为0，跳过优化")
             return None
 
         # 1. 查找刚刚落库的最新候选拟合组
@@ -444,52 +579,24 @@ class PartJointMleService:
                 return None
             curves = [PartCurveResult.model_validate(r) for r in rows]
 
-        try:
-            bic_curve = part_forecast_service.select_curve(curves)
-        except Exception as exc:
-            log.warning(f"[联合MLE] {model} {part} 无法选出BIC最优曲线: {exc}")
+        dep = await PartJointMleService.optimize_part_fit_in_memory(
+            model=model,
+            part=part,
+            input_date=input_date_obj,
+            tags=tags,
+            curves=curves,
+            product_config_code=norm_config,
+        )
+        if dep is None:
             return None
 
-        # 2. 准备调参窗口与年暴露结构
-        tune_windows = build_count_tune_windows(input_date_str)
-        forward_window = build_forward_window(input_date_str)
-        hours_per_day = await part_forecast_service._hours_per_day(model, norm_config)
-        online_by_product = await part_forecast_service._product_online_dates1(model, norm_config)
-        bom = float(await part_forecast_service._bom_quantity(model, norm_config, part))
-
-        tune_exps = await build_part_year_exposures(
-            model, norm_config, part, tune_windows,
-            hours_per_day=hours_per_day,
-            online_by_product=online_by_product,
-            bom_quantity=bom,
-        )
-        forward_exps = await build_part_year_exposures(
-            model, norm_config, part, [forward_window],
-            hours_per_day=hours_per_day,
-            online_by_product=online_by_product,
-            bom_quantity=bom,
-        )
-
-        # 3. 联合 MLE 优化
-        enable_joint_mle()
-        dep = fit_and_deploy(
-            bic_curve,
-            curves,
-            failures=failures,
-            suspensions=suspensions,
-            tune_exps=tune_exps,
-            forward_exps=forward_exps,
-        )
-
-        # 4. scale_a 写入部署α（与导出「部署方案」口径一致）
         scale_a = float(dep.alpha_deploy)
-
         log.info(
             f"[联合MLE-部件] {model} {part} 部署={dep.deploy_name} dist={dep.dist_name} "
             f"scale_a={scale_a:g} (=部署α)"
         )
 
-        # 5. 覆盖更新落库 fit_part
+        # 覆盖更新落库 fit_part
         param_dict = theta_to_param_dict(dep.dist_name, dep.theta_deploy)
         await _ensure_scale_a_columns()
 

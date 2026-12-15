@@ -101,7 +101,7 @@ services:
   # 如果你选择单独构建，务必注释或删除此容器脚本
   fba_ui: 
     build:
-      context: "F:/Program/MyProjects/reis-frontend"  # 根据 Vben Admin Antd 项目存放目录修改此路径
+      context: "E:/seven/integration/reis-frontend"  # 根据 Vben Admin Antd 项目存放目录修改此路径
       dockerfile: Dockerfile
     image: fba_ui:latest
     ports:

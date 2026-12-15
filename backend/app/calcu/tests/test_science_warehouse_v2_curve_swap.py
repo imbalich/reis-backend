@@ -3,6 +3,7 @@ import math
 from datetime import date
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from reliability.Distributions import Exponential_Distribution
 
@@ -96,7 +97,8 @@ def test_mapping_dedupe_keeps_each_product_config_code(monkeypatch) -> None:
     assert [m["product_config_code"] for m in mappings] == ["PS00", "PS01"]
 
 
-def test_build_units_expands_bom_and_uses_earliest_life_start() -> None:
+def test_build_units_expands_bom_prefers_despatch_then_failure_fill() -> None:
+    """有发运用发运日；仅发运缺失的产品才用故障表生产日期补台。"""
     despatch = [
         {"model": "M", "identifier": "A", "life_cycle_time": date(2020, 1, 1)},
         {"model": "M", "identifier": "B", "life_cycle_time": date(2021, 1, 1)},
@@ -107,13 +109,20 @@ def test_build_units_expands_bom_and_uses_earliest_life_start() -> None:
             "manufacturing_date": "2020-06-01",
             "product_lifetime_stage": "新造",
             "discovery_date": "2022-01-01",
-        }
+        },
+        {
+            "product_number": "C",
+            "manufacturing_date": "2020-06-01",
+            "product_lifetime_stage": "新造",
+            "discovery_date": "2022-01-01",
+        },
     ]
 
     units = service_module.build_units_by_product("M", despatch, failures, 4)
 
     assert units["A"] == [date(2020, 1, 1)] * 4
-    assert units["B"] == [date(2020, 6, 1)] * 4
+    assert units["B"] == [date(2021, 1, 1)] * 4  # 已有发运，不与故障生产日取早
+    assert units["C"] == [date(2020, 6, 1)] * 4  # 无发运，故障生产日补台
 
 
 def test_quantity_counts_every_bom_position() -> None:
@@ -131,19 +140,58 @@ def test_quantity_counts_every_bom_position() -> None:
     assert quantity == pytest.approx(4 * _exp_delta(lam, t0, t0 + 1000.0))
 
 
+def test_quantity_applies_deploy_scale_a() -> None:
+    """scale_a≠1 时按 F'=1-(1-F)^a 做 CDF 差分。"""
+    import numpy as np
+
+    from backend.app.calcu.service.science_warehouse_service_change import calibrate_cdf
+
+    lam = 1e-4
+    distribution = Exponential_Distribution(Lambda=lam)
+    input_date = date(2025, 1, 1)
+    life_start = date(2024, 1, 1)
+    units = {"A": [life_start]}
+    scale_a = 2.0
+    hours_per_day = 10.0
+    days = 100
+
+    quantity = Service.calculate_spare_quantity_by_units(
+        distribution,
+        units,
+        ["A"],
+        hours_per_day,
+        input_date,
+        days,
+        scale_a=scale_a,
+    )
+
+    t0 = (input_date - life_start).days * hours_per_day
+    t1 = t0 + days * hours_per_day
+    f0 = 1.0 - np.exp(-lam * t0)
+    f1 = 1.0 - np.exp(-lam * t1)
+    expected = float(calibrate_cdf(np.array([f1]), scale_a)[0] - calibrate_cdf(np.array([f0]), scale_a)[0])
+    assert quantity == pytest.approx(max(expected, 0.0))
+    # 与 scale_a=1 不同
+    q1 = Service.calculate_spare_quantity_by_units(
+        distribution, units, ["A"], hours_per_day, input_date, days, scale_a=1.0
+    )
+    assert quantity != pytest.approx(q1)
+
+
 def test_enough_failures_use_cached_aaron_distribution(monkeypatch) -> None:
     calls = _patch_context_sources(monkeypatch, failure_count=5)
     called = []
 
     async def _fake_get_or_create(model, part, input_date, product_config_code):
         called.append((model, part, input_date, product_config_code))
-        return Exponential_Distribution(Lambda=1e-5)
+        return Exponential_Distribution(Lambda=1e-5), 2.2
 
     monkeypatch.setattr(Service, "_get_or_create_aaron_distribution", staticmethod(_fake_get_or_create))
 
     context = asyncio.run(Service.get_mapping_context("M", "", "P", date(2025, 12, 30)))
 
     assert context["fit_type"] == "fitted"
+    assert context["scale_a"] == pytest.approx(2.2)
     assert called == [("M", "P", date(2025, 12, 30), "PS00")]
     assert calls == {"despatch_config": "PS00", "failure_config": "PS00", "product_config": "PS00"}
     assert context["bl_quantity"] == 2
@@ -174,18 +222,49 @@ def test_small_sample_uses_aaron_exponential_rate(monkeypatch) -> None:
 
 def test_use_cached_fit_false_fits_in_memory(monkeypatch) -> None:
     _patch_context_sources(monkeypatch, failure_count=6)
+    joint_called = []
 
     async def _fake_tags(model, part, input_date, product_config_code=None):
         return [["A", "A-1", date(2020, 1, 1), "2022-01-01", 700, 1000.0, "failure"]]
 
     async def _fake_tag_fit(tags, method):
-        return SimpleNamespace(best_distribution=Exponential_Distribution(Lambda=2e-5))
+        import pandas as pd
+
+        return SimpleNamespace(
+            best_distribution=Exponential_Distribution(Lambda=9e-5),
+            results=pd.DataFrame(
+                [{"Distribution": "Exponential_1P", "Lambda": 9e-5, "BIC": 1.0}]
+            ),
+        )
+
+    async def _fake_joint_mle(**kwargs):
+        joint_called.append(kwargs)
+        return SimpleNamespace(
+            dist_name="Exponential_1P",
+            theta_deploy=np.asarray([2e-5], dtype=float),
+            alpha_deploy=1.8,
+            deploy_name="θ联合+薄α",
+        )
+
+    async def _fake_get_dist(params):
+        assert params.scale_a == pytest.approx(1.8)
+        return Exponential_Distribution(Lambda=2e-5)
 
     async def _should_not_run(*args, **kwargs):
         raise AssertionError("测试口径不应读写 fit_part")
 
     monkeypatch.setattr(service_module.aaron_part_strategy_service, "part_tag_process", _fake_tags)
     monkeypatch.setattr(service_module.aaron_part_fit_service, "tag_fit", _fake_tag_fit)
+    monkeypatch.setattr(
+        service_module.part_joint_mle_service,
+        "optimize_part_fit_in_memory",
+        _fake_joint_mle,
+    )
+    monkeypatch.setattr(
+        service_module.distribute_service,
+        "get_distribution_by_params",
+        _fake_get_dist,
+    )
     monkeypatch.setattr(Service, "_get_or_create_aaron_distribution", staticmethod(_should_not_run))
 
     context = asyncio.run(
@@ -194,6 +273,8 @@ def test_use_cached_fit_false_fits_in_memory(monkeypatch) -> None:
 
     assert context["fit_type"] == "fitted"
     assert context["distribution"].Lambda == pytest.approx(2e-5)
+    assert context["scale_a"] == pytest.approx(1.8)
+    assert joint_called
 
 
 def test_single_calculation_filters_products_by_config(monkeypatch) -> None:

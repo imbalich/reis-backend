@@ -44,8 +44,13 @@ from backend.app.fit_aaron.service.aaron_part_data_service import (
     normalize_failure_dataframe,
     objects_to_dataframe,
 )
+from backend.app.fit_aaron.service.joint_mle.distributions import theta_to_param_dict
 from backend.app.fit_aaron.service.part_fit_service import (
     part_fit_service as aaron_part_fit_service,
+)
+from backend.app.fit_aaron.service.part_joint_mle_service import (
+    fit_everything_results_to_curves,
+    part_joint_mle_service,
 )
 from backend.app.fit_aaron.service.part_strategy_service import (
     part_strategy_service as aaron_part_strategy_service,
@@ -83,6 +88,19 @@ def to_date(value) -> Optional[date]:
     return None if pd.isna(parsed) else parsed.date()
 
 
+def calibrate_cdf(cdf: np.ndarray, scale_a: float = 1.0) -> np.ndarray:
+    """
+    部署α校准：F' = 1 - (1-F)^a = 1 - SF^a，与联合 MLE「部署方案」口径一致。
+    scale_a≈1 时原样返回。
+    """
+    arr = np.asarray(cdf, dtype=float)
+    a = float(scale_a) if scale_a is not None else 1.0
+    if not np.isfinite(a) or abs(a - 1.0) < 1e-12:
+        return arr
+    sf = np.clip(1.0 - arr, 0.0, 1.0)
+    return np.clip(1.0 - np.power(sf, a), 0.0, 1.0)
+
+
 def build_units_by_product(
     model: str,
     despatch_data: list,
@@ -91,7 +109,8 @@ def build_units_by_product(
 ) -> dict[str, list[Optional[date]]]:
     """
     复用 Aaron 构建样本的规则生成零件位置：
-    每个产品按 BOM 用量展开为多个位置，寿命起点取发运日期与故障表生产日期中较早者。
+    每个产品按 BOM 用量展开为多个位置；
+    寿命起点优先用新造发运出厂日，发运缺失时才用故障表生产日期补台。
 
     :return: 产品编号 -> 各零件位置的寿命起点列表
     """
@@ -124,7 +143,7 @@ class ScienceWarehouseServiceChange:
         单库房-单备品-计算流程
 
         :param use_cached_fit: True 先读 fit_part 已入库结果，没有再 Aaron 拟合入库；
-            False 每次现场 Aaron 拟合且只在内存中使用，不读写 fit_part（测试口径）
+            False 现场 Aaron 打标+拟合+联合 MLE（含部署α），只在内存使用，不读写 fit_part（测试/诊断口径）
         :param fit_context_cache: 批次内共享的 型号+派生码+故障件 计算上下文缓存
 
         输出0的主要场景：
@@ -351,7 +370,8 @@ class ScienceWarehouseServiceChange:
                 )
                 skipped_count += 1
                 continue
-            # 5.3 按零件位置累加备件量（BOM 用量已体现在位置数中）
+            # 5.3 按零件位置累加备件量（BOM 用量已体现在位置数中；scale_a=部署α）
+            scale_a = float(context.get("scale_a", 1.0) or 1.0)
             quantity = ScienceWarehouseServiceChange.calculate_spare_quantity_by_units(
                 distribution,
                 context["units_by_product"],
@@ -359,6 +379,7 @@ class ScienceWarehouseServiceChange:
                 context["hours_per_day"],
                 input_date,
                 time_interval_days,
+                scale_a=scale_a,
             )
             model_failure_spare_mapping["fit_type"] = fit_type
             model_failure_spare_mapping["quantity"] = quantity
@@ -367,7 +388,8 @@ class ScienceWarehouseServiceChange:
                 f"[科学库存计算] 型号{model}派生码{product_config_code}故障件{part}备件量计算完成，"
                 f"产品数={model_failure_spare_mapping['product_count']}，"
                 f"零件位置数={model_failure_spare_mapping['unit_count']}，"
-                f"拟合类型={fit_type}，分布={context['distribution_name']}，quantity={quantity:.5f}"
+                f"拟合类型={fit_type}，分布={context['distribution_name']}，"
+                f"scale_a={scale_a:g}，quantity={quantity:.5f}"
             )
 
         # 7.计算该库房-单备品的备件量 以及 最大滚动故障次数
@@ -616,8 +638,11 @@ class ScienceWarehouseServiceChange:
         part: str,
         input_date: date,
         product_config_code: str,
-    ):
-        """按型号、派生码、故障件和截止日期读取已入库的 Aaron 分布。"""
+    ) -> tuple[object, float] | None:
+        """
+        按型号、派生码、故障件和截止日期读取已入库的 Aaron 分布。
+        返回 (distribution, scale_a)；scale_a 为部署α，默认 1.0。
+        """
         for source in (False, True):
             async with async_db_session() as db:
                 rows = await fit_part_dao.get_by_model_and_part(
@@ -636,7 +661,10 @@ class ScienceWarehouseServiceChange:
             params = convert_to_pydantic_model(rows[0], DistributionParams)
             distribution = await distribute_service.get_distribution_by_params(params)
             if distribution is not None:
-                return distribution
+                scale_a = float(getattr(params, "scale_a", 1.0) or 1.0)
+                if not np.isfinite(scale_a) or scale_a <= 0:
+                    scale_a = 1.0
+                return distribution, scale_a
         return None
 
     @staticmethod
@@ -645,13 +673,13 @@ class ScienceWarehouseServiceChange:
         part: str,
         input_date: date,
         product_config_code: str,
-    ):
-        """先读拟合结果，没有则 Aaron 计算入库后再读。"""
-        distribution = await ScienceWarehouseServiceChange._lookup_aaron_distribution(
+    ) -> tuple[object, float] | None:
+        """先读拟合结果，没有则 Aaron 计算入库后再读。返回 (distribution, scale_a)。"""
+        found = await ScienceWarehouseServiceChange._lookup_aaron_distribution(
             model, part, input_date, product_config_code
         )
-        if distribution is not None:
-            return distribution
+        if found is not None:
+            return found
 
         input_date_text = (
             input_date.isoformat() if isinstance(input_date, date) else str(input_date)
@@ -708,6 +736,7 @@ class ScienceWarehouseServiceChange:
             "failure_count": 0,
             "distribution": None,
             "distribution_name": None,
+            "scale_a": 1.0,
             "fit_type": "insufficient_data",
             "error": None,
         }
@@ -757,6 +786,7 @@ class ScienceWarehouseServiceChange:
                     )
                 context["distribution"] = Exponential_Distribution(Lambda=lambda_)
                 context["distribution_name"] = f"Exponential_1P(λ={lambda_:.6e})"
+                context["scale_a"] = 1.0
                 context["fit_type"] = "exponential_fit"
         except (DataValidationError, FailureCheckError) as e:
             context["error"] = e.msg
@@ -776,24 +806,63 @@ class ScienceWarehouseServiceChange:
         input_date: date,
         use_cached_fit: bool,
     ) -> None:
-        """故障数足够时取 Aaron 拟合的 BIC 最优分布。"""
+        """故障数足够时取 Aaron 拟合的 BIC 最优分布（含部署α scale_a）。"""
         if use_cached_fit:
-            distribution = await ScienceWarehouseServiceChange._get_or_create_aaron_distribution(
+            found = await ScienceWarehouseServiceChange._get_or_create_aaron_distribution(
                 model, part, input_date, product_config_code
             )
-            if distribution is None:
+            if found is None:
                 context["error"] = "Aaron 拟合结果为空"
                 return
+            distribution, scale_a = found
         else:
+            # 测试/诊断口径：Aaron 打标+拟合+联合 MLE 全在内存完成，不读写 fit_part
             tags = await aaron_part_strategy_service.part_tag_process(
                 model, part, input_date, product_config_code=product_config_code
             )
             fit = await aaron_part_fit_service.tag_fit(tags, FitMethodType.MLE)
-            distribution = fit.best_distribution
+            curves = fit_everything_results_to_curves(
+                fit.results,
+                model=model,
+                part=part,
+                input_date=input_date,
+                product_config_code=product_config_code,
+            )
+            dep = await part_joint_mle_service.optimize_part_fit_in_memory(
+                model=model,
+                part=part,
+                input_date=input_date,
+                tags=tags,
+                curves=curves,
+                product_config_code=product_config_code,
+            )
+            if dep is not None:
+                param_dict = theta_to_param_dict(dep.dist_name, dep.theta_deploy)
+                params = DistributionParams(
+                    distribution=dep.dist_name,
+                    alpha=param_dict.get("alpha"),
+                    beta=param_dict.get("beta"),
+                    gamma=param_dict.get("gamma"),
+                    mu=param_dict.get("mu"),
+                    sigma=param_dict.get("sigma"),
+                    lambda_=param_dict.get("lambda_"),
+                    optimizer="joint_mle",
+                    scale_a=float(dep.alpha_deploy),
+                )
+                distribution = await distribute_service.get_distribution_by_params(params)
+                scale_a = float(dep.alpha_deploy)
+                if distribution is None:
+                    context["error"] = "联合MLE部署分布构建失败"
+                    return
+            else:
+                # 联合 MLE 跳过时回退寿命 BIC 最优，scale_a=1
+                distribution = fit.best_distribution
+                scale_a = 1.0
         context["distribution"] = distribution
         context["distribution_name"] = getattr(
             distribution, "param_title_long", type(distribution).__name__
         )
+        context["scale_a"] = float(scale_a) if scale_a is not None else 1.0
         context["fit_type"] = "fitted"
 
     @staticmethod
@@ -829,14 +898,17 @@ class ScienceWarehouseServiceChange:
         hours_per_day: float,
         input_date: date,
         time_interval_days: int,
+        scale_a: float = 1.0,
     ) -> float:
         """
-        按零件位置计算备件量：每个位置 F(t+Δ) - F(t) 累加。
+        按零件位置计算备件量：每个位置 F'(t+Δ) - F'(t) 累加。
+        F' = 1-(1-F)^scale_a（部署α）；scale_a=1 时退化为原始 CDF 差。
         t 为截止日距寿命起点的累计运行小时，起点晚于截止日的位置从 0 开始计。
 
         :param units_by_product: 产品编号 -> 各零件位置寿命起点
         :param products: 需要被管理的产品编号列表
         :param hours_per_day: 日历日折算运行小时 = year_days * avg_worktime / 365
+        :param scale_a: 部署α（fit_part.scale_a），默认 1.0
         :return: 备件量
         """
         end_date = input_date + timedelta(days=time_interval_days)
@@ -853,8 +925,14 @@ class ScienceWarehouseServiceChange:
             log.warning(f"[备件量计算] {missing_start_count}个零件位置缺少寿命起点，跳过")
         if not start_hours:
             return 0.0
-        start_cdf = np.atleast_1d(distribution.CDF(xvals=np.array(start_hours), show_plot=False))
-        end_cdf = np.atleast_1d(distribution.CDF(xvals=np.array(end_hours), show_plot=False))
+        start_cdf = np.atleast_1d(
+            distribution.CDF(xvals=np.array(start_hours), show_plot=False)
+        )
+        end_cdf = np.atleast_1d(
+            distribution.CDF(xvals=np.array(end_hours), show_plot=False)
+        )
+        start_cdf = calibrate_cdf(start_cdf, scale_a)
+        end_cdf = calibrate_cdf(end_cdf, scale_a)
         return float(np.clip(end_cdf - start_cdf, 0.0, None).sum())
 
     @staticmethod
@@ -874,7 +952,7 @@ class ScienceWarehouseServiceChange:
         :param warehouse_spare_pairs: 库房-备品组合列表，格式：[(warehouse_code, spare_part_code), ...]
         :param calculation_id: 计算批次ID（可选，如果不提供则自动生成）
         :param save_to_db: 是否保存到数据库（默认True）
-        :param use_cached_fit: False 时全部现场 Aaron 拟合、不读写 fit_part（测试口径）
+        :param use_cached_fit: False 时现场 Aaron+联合MLE（含部署α）、不读写 fit_part（测试/诊断口径）
         :return: 批量计算结果统计
         """
         from datetime import date as date_type
